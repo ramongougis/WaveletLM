@@ -69,20 +69,20 @@ pip install "torch>=2.11" "datasets<3.0" tiktoken sentencepiece tqdm torchao num
 
 ## Training
 
-WaveletLM v2 lives in the standalone [`waveletlm_v2/`](waveletlm_v2/) package (`model.py`, `deltanet.py`, `train_v2.py`, `verify_v2.py`), removing legacy v1 ablation clutter while adding optional **Gated DeltaNet** associative-memory layers, `fp32`-guarded lifting reconstruction, and **CUDA-Graph `O(1)` streaming decode**. *(Pre-v2 legacy training scripts, `config.json`, `runs.md`, `plans/`, and historical April–August 2026 logs are archived in earlier git history prior to the v2 cleanup.)*
+WaveletLM v2 lives in the standalone [`waveletlm/`](waveletlm/) package (`model.py`, `deltanet.py`, `train_v2.py`, `verify_v2.py`), removing legacy v1 ablation clutter while adding optional **Gated DeltaNet** associative-memory layers, `fp32`-guarded lifting reconstruction, and **CUDA-Graph `O(1)` streaming decode**. *(Pre-v2 legacy training scripts, `config.json`, `runs.md`, `plans/`, and historical April–August 2026 logs are archived in earlier git history prior to the v2 cleanup.)*
 
 ```bash
 # Train WaveletLM v2 Micro (24.9M) + Gated DeltaNet [2,6] on WikiText-103 (fits 6 GB VRAM)
-python waveletlm_v2/train_v2.py --preset micro --dataset wikitext-103 --max-train-tokens 4000000 --deltanet --deltanet-layers 2,6 --mbs 8 --grad-accum 1 --optimizer Adagrad --lr 0.035
+python waveletlm/train_v2.py --preset micro --dataset wikitext-103 --max-train-tokens 4000000 --deltanet --deltanet-layers 2,6 --mbs 8 --grad-accum 1 --optimizer Adagrad --lr 0.035
 
 # Train WaveletLM v2 Mini (73.4M) + Gated DeltaNet [2,6] on WikiText-103 (fits 6 GB VRAM with --grad-ckpt)
-python waveletlm_v2/train_v2.py --preset mini --dataset wikitext-103 --max-train-tokens 4000000 --deltanet --deltanet-layers 2,6 --mbs 8 --grad-accum 1 --grad-ckpt --optimizer Adagrad --lr 0.03
+python waveletlm/train_v2.py --preset mini --dataset wikitext-103 --max-train-tokens 4000000 --deltanet --deltanet-layers 2,6 --mbs 8 --grad-accum 1 --grad-ckpt --optimizer Adagrad --lr 0.03
 
 # Run standalone v2 verification suite (Gated DeltaNet MQAR, L=16 fp16 stability, CUDA-Graph O(1) parity)
-python waveletlm_v2/verify_v2.py
+python waveletlm/verify_v2.py
 ```
 
-Key v2 architectural defaults (see [`waveletlm_v2/model.py`](waveletlm_v2/model.py) and [`waveletlm_v2/train_v2.py`](waveletlm_v2/train_v2.py)):
+Key v2 architectural defaults (see [`waveletlm/model.py`](waveletlm/model.py) and [`waveletlm/train_v2.py`](waveletlm/train_v2.py)):
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -109,7 +109,7 @@ v2 training runs save `results_v2.json` and checkpoints under `logs/v2_<preset>_
 - **WaveletLM Legacy PG-19 (`808M`) / WikiText-103 (`883M`):** `5,266–5,730 MiB` inference VRAM, `28.3–28.8 tok/s` eager full-window on an RTX 5090.
 
 ```python
-from waveletlm_v2 import CUDAGraphStreamRunner, WaveletLMv2
+from waveletlm import CUDAGraphStreamRunner, WaveletLMv2
 
 # Load a legacy v1 or native v2 checkpoint and stream at O(1) memory/step via CUDA Graphs
 model = WaveletLMv2.from_v1_checkpoint("best_model_wikitext-103.pt", cfg, vocab_size=50257, device="cuda").eval()
@@ -626,7 +626,7 @@ Additional optional features, OFF by default, are also considered relatively min
 
 ### WaveletLM v2 Controlled Scaling & Gated DeltaNet Ablation (WikiText-103, `4M` tokens)
 
-Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`waveletlm_v2/`](waveletlm_v2/) engine (`T=256`, `seed=1337`, Adagrad, `4M` training tokens = ~3.3% of one WT-103 epoch, zero NaNs):
+Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`waveletlm/`](waveletlm/) engine (`T=256`, `seed=1337`, Adagrad, `4M` training tokens = ~3.3% of one WT-103 epoch, zero NaNs):
 
 | Model Variant | Params | Val Loss (↓) | Test BPB (↓) | Token PPL (↓) | Word PPL (↓) | `O(1)` CUDA-Graph Decode | Log |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

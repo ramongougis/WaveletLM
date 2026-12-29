@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from waveletlm_v2 import CUDAGraphStreamRunner, WaveletLMv2, WaveletLMv2Config
+from waveletlm import CUDAGraphStreamRunner, WaveletLMv2, WaveletLMv2Config
 
 CANONICAL_TEST_WORDS = {
     "wikitext-103": 245_569,

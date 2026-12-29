@@ -28,7 +28,7 @@ except ImportError:
     WaveletLM = None
     load_checkpoint = None
     _HAS_V1 = False
-from waveletlm_v2 import CUDAGraphStreamRunner, WaveletLMv2, WaveletLMv2Config
+from waveletlm import CUDAGraphStreamRunner, WaveletLMv2, WaveletLMv2Config
 
 
 def test1_real_73m_gpu_benchmark():

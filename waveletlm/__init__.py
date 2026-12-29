@@ -1,7 +1,7 @@
 """WaveletLM v2 — Lean Fully-Spectral Core + Gated DeltaNet + O(1) CUDA-Graph Streaming."""
 
-from waveletlm_v2.deltanet import GatedDeltaNetBranch
-from waveletlm_v2.model import (
+from waveletlm.deltanet import GatedDeltaNetBranch
+from waveletlm.model import (
     CUDAGraphStreamRunner,
     GatedSpectralMixerV2,
     LiftingWaveletDecomposeV2,

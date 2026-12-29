@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from waveletlm_v2.deltanet import GatedDeltaNetBranch
+from waveletlm.deltanet import GatedDeltaNetBranch
 
 
 @dataclass
