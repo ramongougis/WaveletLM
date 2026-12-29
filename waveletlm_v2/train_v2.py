@@ -26,6 +26,8 @@ import time
 
 os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
 import torch
 import torch.nn.functional as F
@@ -196,6 +198,10 @@ def main() -> None:
         wavelet_crawl_k=33,
         per_scale_mixer_widths=[1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.5],
         fp32_reconstruct=True,
+        dropout_embedding=0.18,
+        dropout_mixer=0.09,
+        dropout_projection=0.09,
+        dropout_lm_head=0.216,
         deltanet_enabled=args.deltanet,
         deltanet_dim=dn_dim,
         deltanet_heads=4,
@@ -211,8 +217,18 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config_v2.json").write_text(json.dumps({**asdict(cfg), **vars(args)}, indent=2), encoding="utf-8")
 
-    # Optimizer with exact per-group base_lr scaling
-    peak_lr = args.lr if args.lr > 0 else (48.0 / C if args.optimizer == "Adagrad" else (0.02 if args.optimizer == "Muon" else 1e-3))
+    # Optimizer with exact per-group base_lr scaling (matches proven July-Aug v1 runs:
+    # Micro C=256 uses 0.06 @ bs=48 -> 0.04 @ bs=8; Mini C=512 uses 0.075 @ bs=48 -> 0.03 @ bs=8..12)
+    eff_bs_est = max(1, args.mbs * args.grad_accum)
+    if args.lr > 0:
+        peak_lr = args.lr
+    elif args.optimizer == "Adagrad":
+        base_48 = 0.06 if C <= 256 else (0.075 if C <= 512 else 0.05)
+        peak_lr = round(base_48 * min(1.0, math.sqrt(eff_bs_est / 48.0) * 1.4), 4)
+    elif args.optimizer == "Muon":
+        peak_lr = 0.02
+    else:
+        peak_lr = 1e-3
     min_lr = peak_lr * 0.02
     if args.optimizer == "Adagrad":
         optimizers = [torch.optim.Adagrad(model.parameters(), lr=peak_lr, eps=2e-13, weight_decay=args.weight_decay)]
@@ -239,7 +255,7 @@ def main() -> None:
     eff_bs = args.mbs * args.grad_accum
     steps_per_ep = max(1, len(tr) // (T * eff_bs))
     total_steps = args.max_steps if args.max_steps > 0 else (args.epochs * steps_per_ep)
-    warmup_steps = max(1, int(0.15 * total_steps))
+    warmup_steps = max(1, int(0.30 * total_steps))
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     use_amp = device == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and args.amp_dtype == "fp16")
@@ -260,7 +276,7 @@ def main() -> None:
 
     best_val = float("inf")
     t0 = time.time()
-    pbar = tqdm(range(total_steps), desc=f"v2-{args.preset}")
+    pbar = tqdm(range(total_steps), desc=f"v2-{args.preset}", mininterval=15.0)
     for step in pbar:
         if step < warmup_steps:
             lr = peak_lr * (step + 1) / warmup_steps
@@ -323,9 +339,11 @@ def main() -> None:
     avg_nll, ppl_tok, bpt_sw = eval_sliding_window(model, te, T, device, use_amp, amp_dtype)
     bpb_sw = bpt_sw / bpt
     print(f"\n[TEST SLIDING WINDOW] BPB={bpb_sw:.4f} | BPT={bpt_sw:.4f} | PPL(tok)={ppl_tok:.2f} | NLL={avg_nll:.4f}", flush=True)
+    ppl_word = None
     if args.dataset in CANONICAL_TEST_WORDS:
         ratio = len(te) / CANONICAL_TEST_WORDS[args.dataset]
-        print(f"[TEST WORD-LEVEL]     PPL(word)={math.exp(avg_nll * ratio):.2f} (ratio={ratio:.4f})", flush=True)
+        ppl_word = math.exp(avg_nll * ratio)
+        print(f"[TEST WORD-LEVEL]     PPL(word)={ppl_word:.2f} (ratio={ratio:.4f})", flush=True)
 
     # Sample generation with O(1) CUDA Graph runner
     prompt = "Once upon a time," if args.dataset == "tinystories" else "The history of"
@@ -340,7 +358,30 @@ def main() -> None:
         gen.append(int(nxt.item()))
         lg = runner.step(nxt)
     dt_g = time.perf_counter() - t_g0
-    print(f"\n[O(1) STREAM GEN @ {128/dt_g:.1f} tok/s]\n{enc.decode(gen)}\n", flush=True)
+    sample_text = enc.decode(gen)
+    print(f"\n[O(1) STREAM GEN @ {128/dt_g:.1f} tok/s]\n{sample_text}\n", flush=True)
+
+    summary = {
+        "preset": args.preset,
+        "dataset": args.dataset,
+        "max_train_tokens": args.max_train_tokens,
+        "n_train_tokens": int(len(tr)),
+        "deltanet": args.deltanet,
+        "deltanet_layers": dn_layers if args.deltanet else [],
+        "optimizer": args.optimizer,
+        "n_params": int(n_params),
+        "best_val_loss": round(best_val, 5),
+        "test_bpb_sw": round(bpb_sw, 4),
+        "test_bpt_sw": round(bpt_sw, 4),
+        "test_ppl_tok": round(ppl_tok, 2),
+        "test_ppl_word": round(ppl_word, 2) if ppl_word is not None else None,
+        "test_nll": round(avg_nll, 5),
+        "gen_tok_s": round(128.0 / dt_g, 1),
+        "elapsed_min": round((time.time() - t0) / 60.0, 2),
+        "sample_text": sample_text,
+    }
+    (run_dir / "results_v2.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[SAVED] {run_dir / 'results_v2.json'}", flush=True)
 
 
 if __name__ == "__main__":

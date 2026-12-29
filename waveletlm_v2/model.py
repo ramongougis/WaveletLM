@@ -291,7 +291,11 @@ class GatedSpectralMixerV2(nn.Module):
             if gate_in is not None:
                 gate_in = self.proj_in(gate_in)
         gi = gate_in if gate_in is not None else x
-        out = self.mixer(x) * F.silu(self.gate(gi))
+        # Compute SwiGLU product in fp32 so large residual/gate_bias scales never overflow fp16 (65504),
+        # while keeping the linear GEMMs in fast fp16 Tensor Cores.
+        a = self.mixer(x)
+        b = self.gate(gi)
+        out = (a.float() * F.silu(b.float())).to(a.dtype)
         if self.U is not None:
             out = out + torch.matmul(torch.matmul(x, self.V), self.U.t())
         if self.proj_out is not None:
@@ -323,7 +327,8 @@ class WaveletLMv2Block(nn.Module):
         if cfg.decompose_bypass:
             self.history_gains = nn.Parameter(torch.zeros(self.S, cfg.C))
             self.cross_layer_mix = nn.Linear(cfg.C, cfg.C, bias=False)
-            nn.init.normal_(self.cross_layer_mix.weight, std=0.02)
+            with torch.no_grad():
+                self.cross_layer_mix.weight.copy_(0.5 * torch.eye(cfg.C))
 
         self.wavelet_decomp_norm = cfg.wavelet_decomp_norm
         if cfg.wavelet_decomp_norm:
@@ -500,8 +505,7 @@ class WaveletLMv2Block(nn.Module):
         x_out = self._spectral_body(x_t, approx, details, gate_bias)
 
         if self.deltanet is not None:
-            dn_out, dn_new = self.deltanet.forward_step(x_in, blk_cache["dn_state"])
-            blk_cache["dn_state"].copy_(dn_new)
+            dn_out = self.deltanet.forward_step(x_in, blk_cache["dn_state"])
             x_out = x_out + dn_out
 
         return x_out, cur_rm
@@ -650,7 +654,10 @@ class CUDAGraphStreamRunner:
             {
                 "rings": [r.clone() for r in lc["rings"]],
                 "rm_sum": lc["rm_sum"].clone() if lc["rm_sum"] is not None else None,
-                "dn_state": lc["dn_state"].clone() if lc["dn_state"] is not None else None,
+                "dn_state": (
+                    {k: v.clone() for k, v in lc["dn_state"].items()}
+                    if lc["dn_state"] is not None else None
+                ),
             }
             for lc in cache["layers"]
         ]
@@ -680,14 +687,17 @@ class CUDAGraphStreamRunner:
             if lc["rm_sum"] is not None:
                 lc["rm_sum"].copy_(sv["rm_sum"])
             if lc["dn_state"] is not None:
-                lc["dn_state"].copy_(sv["dn_state"])
+                for k in lc["dn_state"]:
+                    lc["dn_state"][k].copy_(sv["dn_state"][k])
 
         return first_logits
 
     @torch.no_grad()
-    def step(self, next_tok: torch.Tensor) -> torch.Tensor:
+    def step(self, next_tok: torch.Tensor, clone: bool = False) -> torch.Tensor:
+        """Advance one token. Note: returns the reused static logits buffer unless `clone=True`."""
         if self._graph is not None:
             self._static_tok.copy_(next_tok)
             self._graph.replay()
-            return self._static_logits
-        return self.model.forward_step(next_tok, self._cache)
+            return self._static_logits.clone() if clone else self._static_logits
+        out = self.model.forward_step(next_tok, self._cache)
+        return out.clone() if clone else out
