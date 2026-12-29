@@ -811,15 +811,18 @@ class LiftingWaveletDecompose(nn.Module):
 
             if self.wavelet_crawl:
                 K = self.wavelet_crawl_k
-                offsets = self._crawl_offsets[level]  # K distinct positive ints
-                weights = F.softmax(self.dilation_logits[level], dim=0)
-                max_d = offsets[-1]  # offsets are sorted ascending by construction
-                padded = F.pad(cur, (0, 0, max_d, 0))
-                # Sum_k w_k * cur shifted-back-by-offsets[k]
-                odd = sum(
-                    weights[k] * padded[:, max_d - offsets[k]:max_d - offsets[k] + T, :]
-                    for k in range(K)
-                )
+                offsets = self._crawl_offsets[level]  # K contiguous positive ints
+                weights = F.softmax(self.dilation_logits[level], dim=0).to(cur.dtype)
+                min_d, max_d = offsets[0], offsets[-1]
+                # Exact causal depthwise 1D convolution:
+                # odd[t] = sum_{k=0..K-1} w[k] * cur[t - (min_d + k)]
+                # Replaces K full-tensor Python slice/mul/add ops per level with
+                # a single fused depthwise conv1d (bit-equivalent to fp32 1e-6).
+                C_cur = cur.shape[2]
+                x_ct = cur.transpose(1, 2)
+                padded = F.pad(x_ct, (max_d, 0))[:, :, :T + max_d - min_d]
+                w = weights.flip(0).view(1, 1, K).expand(C_cur, 1, K)
+                odd = F.conv1d(padded, w, groups=C_cur).transpose(1, 2)
             else:
                 padded = F.pad(cur, (0, 0, base_dilation, 0))
                 odd = padded[:, :-base_dilation, :]
@@ -829,6 +832,94 @@ class LiftingWaveletDecompose(nn.Module):
             predicted = self.predict_nets[level](even)
             detail = (odd - predicted) * self.inv_sqrt2
 
+            update = self.update_nets[level](detail)
+            approx = (even + update) * self.inv_sqrt2
+
+            details.append(detail)
+            cur = approx
+
+        return cur, details
+
+    def max_lags(self) -> List[int]:
+        """Maximum causal lag (ring-buffer length) required at each level."""
+        if self.wavelet_crawl:
+            return [self._crawl_offsets[level][-1] for level in range(self.levels)]
+        return [int(self.dilations[level]) for level in range(self.levels)]
+
+    def forward_prefill_cache(self, x: torch.Tensor):
+        """Vectorized prefill forward that also snapshots per-level ring buffers
+        for bit-exact O(1)-per-token streaming decode."""
+        B, T, C_cur = x.shape
+        details: List[torch.Tensor] = []
+        rings: List[torch.Tensor] = []
+        ptrs: List[int] = []
+        cur = x
+
+        for level in range(self.levels):
+            base_dilation = self.dilations[level]
+            max_d = self._crawl_offsets[level][-1] if self.wavelet_crawl else int(base_dilation)
+
+            # Snapshot trailing max_d vectors of cur (left-padded with zeros if T < max_d)
+            # so index (0 - lag) % max_d == max_d - lag holds cur[:, T - lag, :].
+            ring = torch.zeros(B, max_d, C_cur, device=cur.device, dtype=cur.dtype)
+            take = min(T, max_d)
+            if take > 0:
+                ring[:, max_d - take:, :] = cur[:, T - take:, :]
+            rings.append(ring)
+            ptrs.append(0)
+
+            if self.wavelet_crawl:
+                K = self.wavelet_crawl_k
+                offsets = self._crawl_offsets[level]
+                weights = F.softmax(self.dilation_logits[level], dim=0).to(cur.dtype)
+                min_d = offsets[0]
+                x_ct = cur.transpose(1, 2)
+                padded = F.pad(x_ct, (max_d, 0))[:, :, :T + max_d - min_d]
+                w = weights.flip(0).view(1, 1, K).expand(C_cur, 1, K)
+                odd = F.conv1d(padded, w, groups=C_cur).transpose(1, 2)
+            else:
+                padded = F.pad(cur, (0, 0, base_dilation, 0))
+                odd = padded[:, :-base_dilation, :]
+
+            even = cur
+            predicted = self.predict_nets[level](even)
+            detail = (odd - predicted) * self.inv_sqrt2
+            update = self.update_nets[level](detail)
+            approx = (even + update) * self.inv_sqrt2
+
+            details.append(detail)
+            cur = approx
+
+        return cur, details, rings, ptrs
+
+    def forward_step(self, x_t: torch.Tensor, rings: List[torch.Tensor], ptrs: List[int]):
+        """O(1)-per-token causal lifting step on x_t of shape [B, 1, C].
+        Reads exact historical lags from per-level ring buffers and advances ptrs in-place."""
+        details: List[torch.Tensor] = []
+        cur = x_t  # [B, 1, C]
+
+        for level in range(self.levels):
+            ring = rings[level]  # [B, max_d, C]
+            md = ring.shape[1]
+            ptr = ptrs[level]
+
+            if self.wavelet_crawl:
+                offsets = self._crawl_offsets[level]
+                weights = F.softmax(self.dilation_logits[level], dim=0).to(cur.dtype)
+                idxs = [(ptr - o) % md for o in offsets]
+                gathered = ring[:, idxs, :]  # [B, K, C]
+                odd = torch.einsum('k,bkc->bc', weights, gathered).unsqueeze(1)
+            else:
+                d = self.dilations[level]
+                odd = ring[:, (ptr - d) % md, :].unsqueeze(1)
+
+            # Push current input into ring at ptr (evicting lag max_d + 1)
+            ring[:, ptr, :] = cur.squeeze(1)
+            ptrs[level] = (ptr + 1) % md
+
+            even = cur
+            predicted = self.predict_nets[level](even)
+            detail = (odd - predicted) * self.inv_sqrt2
             update = self.update_nets[level](detail)
             approx = (even + update) * self.inv_sqrt2
 
@@ -3255,7 +3346,7 @@ class WaveletLMBlock(nn.Module):
 
         # Projection and residual
         if self.skip_proj_out:
-            projected = reconstructed_padded
+            projected = reconstructed_padded[:, :, :self.C] if self.Cp != self.C else reconstructed_padded
         else:
             projected = self.proj_out(reconstructed_padded)
 
@@ -3293,6 +3384,281 @@ class WaveletLMBlock(nn.Module):
         if self.associative_bypass_cross_layer:
             return x, current_running_mean, amb_out
         return x, current_running_mean
+
+    def supports_streaming(self) -> bool:
+        """True if this block supports bit-exact O(1) ring-buffer streaming decode."""
+        return (
+            not getattr(self, "is_complex_invertible", False)
+            and not getattr(self, "is_complex_mixer", False)
+            and self.wavelet_mode == "lifting"
+            and isinstance(self.lifting_wavelet, LiftingWaveletDecompose)
+            and not self.is_subband_mode
+            and not self.fwpkm_enabled
+            and not self.associative_bypass_enabled
+        )
+
+    def _forward_spectral_body(self, x: torch.Tensor, approx: torch.Tensor,
+                               details: List[torch.Tensor],
+                               gate_bias_scales: Optional[torch.Tensor]) -> torch.Tensor:
+        """Pointwise-in-time spectral stack + reconstruct + residual/MLP tail.
+        Shared between prefill_stream ([B, T, C]) and forward_step ([B, 1, C])."""
+        coeffs_top_down = [approx] + details[::-1]
+        stacked_coeffs = torch.stack(coeffs_top_down, dim=2)  # [B, T, S, Cp]
+        S = self.s_effective
+
+        if self.wavelet_decomp_norm:
+            stacked_coeffs = torch.stack(
+                [self.decomp_norms[s](stacked_coeffs[:, :, s, :]) for s in range(S)], dim=2
+            )
+
+        if self.decompose_bypass and gate_bias_scales is not None:
+            stacked_coeffs = stacked_coeffs + gate_bias_scales
+
+        if self.fht_thue_morse_signflips:
+            stacked_coeffs = stacked_coeffs * self.fht_signs
+
+        if self.fht_input_cap_enabled:
+            stacked_coeffs = stacked_coeffs.clamp(-self.fht_input_cap_value, self.fht_input_cap_value)
+
+        stacked_spec = (self.fht(stacked_coeffs) if self.mixer_transform is None
+                        else self.mixer_transform.forward(stacked_coeffs))
+
+        if self.coefficient_shrinkage == "pre":
+            stacked_spec = self.coeff_shrink(stacked_spec)
+
+        if self.coefficient_shrinkage == "replace":
+            mixed_spec = self.coeff_shrink(stacked_spec)
+        elif self.mixer_depth == 1:
+            current_spec = stacked_spec
+            N_trained = self.mixer_recurrence_steps
+            K = self.mixer_recurrence_distinct_mixer_count
+            N = N_trained
+            if (not self.training) and self.mixer_recurrence_inference_steps > 0:
+                N = max(1, min(self.mixer_recurrence_inference_steps, N_trained))
+            apply_residual = self.mixer_recurrence_residuals and (N_trained * K > 1)
+            input_spec = stacked_spec if apply_residual else None
+            dense = (self.recur_dense_A is not None) and (N * K > 1)
+            states = [stacked_spec] if dense else None
+            cache_gate = (self.mixer_recurrence_cache_gate
+                          and self.use_mixer_gate and N > 1 and (N * K > 1))
+            gate_cache = [[None] * S for _ in range(K)] if cache_gate else None
+            for n_idx in range(N):
+                for bank_idx in range(K):
+                    step_mixers = (None if self.mixer_mom_enabled else self.scale_mixers) \
+                        if bank_idx == 0 else self.scale_mixers_recurrent_extra[bank_idx - 1]
+                    is_first_step = (n_idx == 0 and bank_idx == 0)
+                    if dense:
+                        t_app = n_idx * K + bank_idx
+                        row = self.recur_dense_A[t_app, :t_app + 1]
+                        if self.mixer_recurrence_dense_normalize:
+                            row = torch.softmax(row.float(), dim=0).to(states[0].dtype)
+                        step_spec = states[0] * row[0]
+                        for k in range(1, t_app + 1):
+                            step_spec = step_spec + states[k] * row[k]
+                    elif apply_residual and not is_first_step:
+                        step_spec = current_spec + input_spec
+                    else:
+                        step_spec = current_spec
+                    reuse_cache = cache_gate and n_idx > 0
+                    routed_gate_input = (
+                        torch.einsum('rs,btsd->btrd', self.scale_routing, step_spec)
+                        if (self.cross_scale_gating and not reuse_cache) else None
+                    )
+                    mom_w = mom_i = None
+                    if self.mixer_mom_enabled:
+                        _g = torch.softmax(self.mom_router.float(), dim=-1)
+                        _tv, _ti = torch.topk(_g, self.mixer_mom_topk, dim=-1)
+                        mom_w = (_tv / _tv.sum(dim=-1, keepdim=True)).to(step_spec.dtype)
+                        mom_i = _ti.tolist()
+                    mixed_by_scale = []
+                    for s in range(S):
+                        Xs = step_spec[:, :, s, :]
+                        if reuse_cache:
+                            Ys = step_mixers[s](Xs, cached_gate=gate_cache[bank_idx][s])
+                        elif cache_gate:
+                            Gs = routed_gate_input[:, :, s, :] if routed_gate_input is not None else None
+                            Ys, g = step_mixers[s](Xs, gate_input=Gs, return_gate=True)
+                            gate_cache[bank_idx][s] = g
+                        else:
+                            Gs = routed_gate_input[:, :, s, :] if routed_gate_input is not None else None
+                            if self.mixer_mom_enabled:
+                                Ys = mom_w[s, 0] * self.mom_experts[mom_i[s][0]](Xs, gate_input=Gs)
+                                for _j in range(1, self.mixer_mom_topk):
+                                    Ys = Ys + mom_w[s, _j] * self.mom_experts[mom_i[s][_j]](Xs, gate_input=Gs)
+                            else:
+                                Ys = step_mixers[s](Xs, gate_input=Gs)
+                        mixed_by_scale.append(Xs + Ys if apply_residual else Ys)
+                    current_spec = torch.stack(mixed_by_scale, dim=2)
+                    is_final_step = (n_idx == N - 1) and (bank_idx == K - 1)
+                    if self.mixer_step_norms is not None and not is_final_step:
+                        current_spec = torch.stack(
+                            [self.mixer_step_norms[s](current_spec[:, :, s, :]) for s in range(S)], dim=2
+                        )
+                    if dense:
+                        states.append(current_spec)
+            mixed_spec = current_spec
+        else:
+            current_spec = stacked_spec
+            for _ in range(self.mixer_recurrence_steps):
+                mixed_spec = current_spec
+                for d in range(self.mixer_depth):
+                    depth_mixers = self.scale_mixers_by_depth[d]
+                    mixed_by_scale = []
+                    for s in range(S):
+                        Xs = mixed_spec[:, :, s, :]
+                        if d < self.mixer_depth - 1:
+                            Xs_normed = self.mixer_depth_norms[d][s](Xs)
+                            if self.mixer_depth_stabilizers:
+                                Xs_normed = self.mixer_depth_betas[d] * Xs_normed
+                            Ys = depth_mixers[s](Xs_normed)
+                            if self.mixer_depth_stabilizers:
+                                Ys = self.mixer_depth_alphas[d] * Ys
+                            mixed_by_scale.append(Xs + Ys if self.mixer_depth_residuals else Ys)
+                        else:
+                            Ys = depth_mixers[s](Xs)
+                            mixed_by_scale.append(Xs + Ys if self.mixer_depth_residuals else Ys)
+                    mixed_spec = torch.stack(mixed_by_scale, dim=2)
+                current_spec = mixed_spec
+            mixed_spec = current_spec
+
+        if self.coefficient_shrinkage == "post":
+            mixed_spec = self.coeff_shrink(mixed_spec)
+
+        if self.fht_input_cap_enabled:
+            mixed_spec = mixed_spec.clamp(-self.fht_input_cap_value, self.fht_input_cap_value)
+
+        mixed_all = (self.fht(mixed_spec) if self.mixer_transform is None
+                     else self.mixer_transform.inverse(mixed_spec))
+
+        if self.wavelet_recon_norm:
+            mixed_all = torch.stack(
+                [self.recon_norms[s](mixed_all[:, :, s, :]) for s in range(S)], dim=2
+            )
+
+        if self.fht_thue_morse_signflips:
+            mixed_all = mixed_all * self.fht_signs
+
+        mixed_list = list(mixed_all.unbind(dim=2))
+        processed_top_down = []
+        for idx, mixed in enumerate(mixed_list):
+            mixed = self.dropout_mix(mixed)
+            scaled = mixed * (self.scale_weights[idx] * self.scale_mask[idx]
+                              if self._scale_masked else self.scale_weights[idx])
+            processed_top_down.append(scaled)
+
+        approx_proc = processed_top_down[0]
+        details_proc = processed_top_down[1:][::-1]
+        reconstructed_padded = self.lifting_reconstruct(approx_proc, details_proc)
+
+        if self.skip_proj_out:
+            projected = reconstructed_padded[:, :, :self.C] if self.Cp != self.C else reconstructed_padded
+        else:
+            projected = self.proj_out(reconstructed_padded)
+
+        if self.disable_residual:
+            x = self.dropout_proj(projected)
+        elif self.learned_residual:
+            x = self.residual_alpha_spectral * x + self.dropout_proj(projected)
+        else:
+            x = x + self.dropout_proj(projected)
+
+        if self.use_mlp or self.pkm_enabled or self.disable_residual or self.learned_residual:
+            h2 = self.ln2(x)
+            mem_out = torch.zeros_like(h2)
+            if self.use_mlp:
+                mem_out = mem_out + self.alpha_mlp * self.ffwd(h2)
+            if self.pkm_enabled:
+                mem_out = mem_out + self.alpha_pkm * self.pkm(h2)
+            if self.disable_residual:
+                x = mem_out
+            elif self.learned_residual:
+                x = self.residual_alpha_mlp * x + mem_out
+            else:
+                x = x + mem_out
+
+        return x
+
+    def forward_prefill_stream(self, x: torch.Tensor, prev_state: Optional[torch.Tensor] = None,
+                               token_embeddings: Optional[torch.Tensor] = None):
+        """Vectorized prefill forward that initializes this block's O(1) streaming cache."""
+        current_running_mean = None
+        gate_bias_scales = None
+        bypass_state = {}
+
+        if self.decompose_bypass:
+            if self.decompose_bypass_ssm:
+                decay = torch.exp(-F.softplus(self.ssm_theta))
+                current_running_mean, ssm_last = _compute_multipole_ssm(x, decay, self.ssm_G, prev_state=None)
+                bypass_state['ssm_last'] = ssm_last.float()
+            elif self.decompose_bypass_ema:
+                current_running_mean = _compute_data_dependent_ema(
+                    x, self.ema_gate.weight, self.ema_gate.bias)
+                bypass_state['ema_last'] = current_running_mean[:, -1:, :].float()
+            else:
+                current_running_mean = _compute_running_mean(x)
+                bypass_state['rm_sum'] = x.float().sum(dim=1, keepdim=True)
+                bypass_state['rm_count'] = x.size(1)
+
+            mixed_context = (current_running_mean + self.cross_layer_mix(prev_state)
+                             if prev_state is not None else current_running_mean)
+            gate_bias_scales = torch.stack([
+                pad_features_to_pow2(mixed_context * self.history_gains[s].view(1, 1, self.C), self.Cp)
+                for s in range(self.s_effective)
+            ], dim=2)
+
+        if self.per_layer_embedding and token_embeddings is not None:
+            x = x + self.embedding_residual_gamma * token_embeddings
+
+        h = pad_features_to_pow2(self.ln1(x), self.Cp)
+        approx, details, rings, ptrs = self.lifting_wavelet.forward_prefill_cache(h)
+        x = self._forward_spectral_body(x, approx, details, gate_bias_scales)
+        block_cache = {'rings': rings, 'ptrs': ptrs, 'bypass': bypass_state}
+        return x, current_running_mean, block_cache
+
+    def forward_step(self, x_t: torch.Tensor, block_cache: dict,
+                     prev_state: Optional[torch.Tensor] = None,
+                     token_embeddings: Optional[torch.Tensor] = None):
+        """O(1)-per-token streaming forward step on x_t of shape [B, 1, C]."""
+        current_running_mean = None
+        gate_bias_scales = None
+
+        if self.decompose_bypass:
+            bs = block_cache['bypass']
+            if self.decompose_bypass_ssm:
+                decay = torch.exp(-F.softplus(self.ssm_theta)).to(torch.float32)  # [C, P]
+                h_prev = bs['ssm_last']  # [B, C, P]
+                x_f = x_t.squeeze(1).float().unsqueeze(-1)  # [B, C, 1]
+                h_new = decay.unsqueeze(0) * h_prev + (1.0 - decay.unsqueeze(0)) * x_f
+                bs['ssm_last'] = h_new
+                current_running_mean = torch.einsum(
+                    'bcp,cp->bc', h_new, self.ssm_G.to(torch.float32)
+                ).unsqueeze(1).to(x_t.dtype)
+            elif self.decompose_bypass_ema:
+                alpha = torch.sigmoid(
+                    F.linear(x_t, self.ema_gate.weight, self.ema_gate.bias)
+                ).float()
+                ema_new = alpha * bs['ema_last'] + (1.0 - alpha) * x_t.float()
+                bs['ema_last'] = ema_new
+                current_running_mean = ema_new.to(x_t.dtype)
+            else:
+                bs['rm_sum'] = bs['rm_sum'] + x_t.float()
+                bs['rm_count'] += 1
+                current_running_mean = (bs['rm_sum'] / float(bs['rm_count'])).to(x_t.dtype)
+
+            mixed_context = (current_running_mean + self.cross_layer_mix(prev_state)
+                             if prev_state is not None else current_running_mean)
+            gate_bias_scales = torch.stack([
+                pad_features_to_pow2(mixed_context * self.history_gains[s].view(1, 1, self.C), self.Cp)
+                for s in range(self.s_effective)
+            ], dim=2)
+
+        if self.per_layer_embedding and token_embeddings is not None:
+            x_t = x_t + self.embedding_residual_gamma * token_embeddings
+
+        h = pad_features_to_pow2(self.ln1(x_t), self.Cp)
+        approx, details = self.lifting_wavelet.forward_step(h, block_cache['rings'], block_cache['ptrs'])
+        x_out = self._forward_spectral_body(x_t, approx, details, gate_bias_scales)
+        return x_out, current_running_mean
 
 
 class WaveletLMBlockMoE(nn.Module):
@@ -4246,6 +4612,66 @@ class WaveletLM(nn.Module):
 
         return logits, loss
 
+    def supports_streaming(self) -> bool:
+        """True if this WaveletLM supports bit-exact O(1) ring-buffer streaming decode."""
+        if self.bbce_enabled or self.loop_iterations != 1 or self.cross_layer_dense_skips:
+            return False
+        for layer in self.layers:
+            if not isinstance(layer, WaveletLMBlock) or not layer.supports_streaming():
+                return False
+        return True
+
+    def prefill_stream(self, idx: torch.Tensor):
+        """Vectorized prefill over prompt idx [B, T] returning (last_logits [B, 1, V], cache).
+        The returned cache supports O(1)-per-token bit-exact decoding via forward_step()."""
+        tok_emb = self.token_embedding(idx)
+        if self.stab_embed_scaling:
+            tok_emb = tok_emb * self._embed_scale
+        x = self.dropout_emb(tok_emb)
+        ple = tok_emb if self.per_layer_embedding else None
+
+        current_state = None
+        eff_count = self.effective_layer_count
+        get_layer = (lambda i: self.layers[0]) if self.looped_blocks else (lambda i: self.layers[i])
+
+        layer_caches = []
+        for layer_idx in range(eff_count):
+            layer = get_layer(layer_idx)
+            x, current_state, blk_cache = layer.forward_prefill_stream(
+                x, prev_state=current_state, token_embeddings=ple
+            )
+            layer_caches.append(blk_cache)
+
+        x_last = self.final_ln(x[:, -1:, :])
+        x_last = self.dropout_lm(x_last)
+        logits = self.lm_head(x_last)
+        return logits, {'layers': layer_caches, 'tokens_seen': idx.size(1)}
+
+    def forward_step(self, next_idx: torch.Tensor, cache: dict):
+        """O(1)-per-token streaming decode step for next_idx [B, 1].
+        Mutates cache in-place and returns logits [B, 1, V]."""
+        tok_emb = self.token_embedding(next_idx)
+        if self.stab_embed_scaling:
+            tok_emb = tok_emb * self._embed_scale
+        x = self.dropout_emb(tok_emb)
+        ple = tok_emb if self.per_layer_embedding else None
+
+        current_state = None
+        eff_count = self.effective_layer_count
+        get_layer = (lambda i: self.layers[0]) if self.looped_blocks else (lambda i: self.layers[i])
+
+        layer_caches = cache['layers']
+        for layer_idx in range(eff_count):
+            layer = get_layer(layer_idx)
+            x, current_state = layer.forward_step(
+                x, layer_caches[layer_idx], prev_state=current_state, token_embeddings=ple
+            )
+
+        cache['tokens_seen'] += next_idx.size(1)
+        x = self.final_ln(x)
+        x = self.dropout_lm(x)
+        return self.lm_head(x)
+
 
 # ==============================================================================
 # 9. MULTINODAL — Cross-Cell Gate & Multi-Node WaveletLM
@@ -4734,6 +5160,7 @@ class QuantizedEmbedding(nn.Module):
         self.embedding_dim = original.embedding_dim
         self.bits = bits
         self.padding_idx = original.padding_idx
+        self._out_dtype = original.weight.dtype
 
         if bits >= 16:
             self.weight = original.weight
@@ -4744,12 +5171,39 @@ class QuantizedEmbedding(nn.Module):
             self.register_buffer('weight_scale', scale)
             self._quantized = True
 
+    def _active_dtype(self, device_type: str):
+        if torch.is_autocast_enabled(device_type):
+            return torch.get_autocast_dtype(device_type)
+        return self._out_dtype
+
     def forward(self, x):
         if self._quantized:
-            w = dequantize_tensor(self.weight_int, self.weight_scale, self.bits, dtype=torch.float16)
+            w = dequantize_tensor(
+                self.weight_int, self.weight_scale, self.bits,
+                dtype=self._active_dtype(x.device.type),
+            )
         else:
             w = self.weight
         return F.embedding(x, w, padding_idx=self.padding_idx)
+
+
+class TiedQuantizedLMHead(nn.Module):
+    """LM head sharing its quantized weight/scale buffers with QuantizedEmbedding."""
+
+    def __init__(self, q_embedding: QuantizedEmbedding, bias: Optional[nn.Parameter] = None):
+        super().__init__()
+        self.q_embedding = q_embedding
+        self.bias = nn.Parameter(bias.data.clone()) if bias is not None else None
+
+    def forward(self, x):
+        if self.q_embedding._quantized:
+            w = dequantize_tensor(
+                self.q_embedding.weight_int, self.q_embedding.weight_scale,
+                self.q_embedding.bits, dtype=x.dtype,
+            )
+        else:
+            w = self.q_embedding.weight
+        return F.linear(x, w, self.bias)
 
 
 def _get_mixer_bits(scale_idx, config):
@@ -4824,8 +5278,8 @@ def quantize_model(model, config):
         cell.token_embedding = QuantizedEmbedding(cell.token_embedding, emb_bits)
 
         if tied:
-            # Share the quantized weight with lm_head via a thin wrapper
-            cell.lm_head = QuantizedLinear(cell.lm_head, emb_bits)
+            # Share the quantized weight buffers with token_embedding (zero duplication)
+            cell.lm_head = TiedQuantizedLMHead(cell.token_embedding, bias=getattr(cell.lm_head, 'bias', None))
         else:
             cell.lm_head = QuantizedLinear(cell.lm_head, emb_bits)
 

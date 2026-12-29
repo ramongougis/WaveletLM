@@ -368,24 +368,35 @@ def generate_one(
     fwpkm_inference_updates: bool = False,
     fwpkm_update_lr: float = 0.01,
     fwpkm_chunk_size: int = 64,
+    use_streaming: bool = True,
 ):
     """Generate tokens one at a time with optional inference strategies."""
     idx = input_tensor.clone()
     device = idx.device
     prompt_len = idx.size(1)
 
+    base_model = getattr(model, "_orig_mod", model)
+
     # Reset semantic state
-    if hasattr(model, 'reset_semantic_state'):
-        model.reset_semantic_state()
+    if hasattr(base_model, 'reset_semantic_state'):
+        base_model.reset_semantic_state()
 
     # Reset FwPKM fast weights at start of generation
-    if fwpkm_inference_updates and hasattr(model, 'reset_fast_weights'):
-        model.reset_fast_weights()
+    if fwpkm_inference_updates and hasattr(base_model, 'reset_fast_weights'):
+        base_model.reset_fast_weights()
+
+    # Disable cross-window semantic carry during overlapping-prefix decode.
+    # Without this, every token step injects the previous step's tail summary
+    # back into position 0..T-1 of the overlapping prefix and compounds it
+    # recursively across all generated tokens (matching train.py eval guard).
+    _prev_cwb = getattr(base_model, 'decompose_bypass_cross_window', False)
+    if hasattr(base_model, 'decompose_bypass_cross_window'):
+        base_model.decompose_bypass_cross_window = False
 
     # Wavelet coherence: compute prompt's topic fingerprint
     prompt_fingerprint = None
     coherence_drift_scores = []
-    _wavelet_emb_fn = getattr(model, 'token_embedding', None)
+    _wavelet_emb_fn = getattr(base_model, 'token_embedding', None)
     if wavelet_coherence and _wavelet_emb_fn is not None:
         prompt_emb = _wavelet_emb_fn(idx)
         if prompt_emb.size(1) >= (1 << wavelet_coherence_levels):
@@ -396,113 +407,142 @@ def generate_one(
     log_probs_list = []
     entropies_list = []
 
-    base_model = getattr(model, "_orig_mod", model)
     bbce_enabled = getattr(base_model, "bbce_enabled", False)
     bbce_bsc = (
         int(base_model._bbce_preprocessor.block_size_compressed) if bbce_enabled else None
     )
 
-    for i in range(num_tokens):
-        idx_cond = idx[:, -context_len:]
-        if bbce_enabled:
-            idx_cond = pad_idx_for_bbce(idx_cond, bbce_bsc)
+    # Bit-exact O(1) ring-buffer streaming decode: engages whenever the model
+    # supports it, lookahead/BBCE are off, and hard sliding-window truncation
+    # isn't requested (i.e. prompt_len + num_tokens <= context_len).
+    can_stream = (
+        use_streaming
+        and lookahead_k == 0
+        and not bbce_enabled
+        and (prompt_len + num_tokens <= context_len)
+        and hasattr(base_model, 'supports_streaming')
+        and base_model.supports_streaming()
+    )
+    stream_cache = None
+    cached_logits = None
 
-        with torch.autocast(device_type=device.type, dtype=amp_dtype,
-                            enabled=use_amp and device.type == 'cuda'):
-            logits, _ = model(idx_cond, targets=None)
-        next_logits = logits[:, -1, :].float()
+    try:
+        if can_stream:
+            with torch.autocast(device_type=device.type, dtype=amp_dtype,
+                                enabled=use_amp and device.type == 'cuda'):
+                cached_logits, stream_cache = base_model.prefill_stream(idx)
 
-        # Periodically clear cache
-        if i % 128 == 127 and device.type == 'cuda':
-            torch.cuda.empty_cache()
+        for i in range(num_tokens):
+            if can_stream:
+                if i == 0:
+                    logits = cached_logits
+                else:
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype,
+                                        enabled=use_amp and device.type == 'cuda'):
+                        logits = base_model.forward_step(idx[:, -1:], stream_cache)
+            else:
+                idx_cond = idx[:, -context_len:]
+                if bbce_enabled:
+                    idx_cond = pad_idx_for_bbce(idx_cond, bbce_bsc)
 
-        # Repetition penalty
-        if repetition_penalty != 1.0:
-            next_logits = apply_repetition_penalty(next_logits, idx, repetition_penalty)
+                with torch.autocast(device_type=device.type, dtype=amp_dtype,
+                                    enabled=use_amp and device.type == 'cuda'):
+                    logits, _ = model(idx_cond, targets=None)
 
-        # Entropy tracking
-        if return_stats or entropy_adaptive:
-            raw_probs = torch.softmax(next_logits, dim=-1)
-            log_raw = torch.log(raw_probs + 1e-12)
-            entropy = -(raw_probs * log_raw).sum(dim=-1)
-            if return_stats:
-                entropies_list.append(entropy[0].item())
+                # Periodically clear cache (only needed for growing full-window decode)
+                if i % 128 == 127 and device.type == 'cuda':
+                    torch.cuda.empty_cache()
 
-        # Temperature (possibly adaptive)
-        if entropy_adaptive:
-            vocab_size = next_logits.size(-1)
-            max_entropy = math.log(vocab_size)
-            h_norm = entropy[0].item() / max_entropy
-            adaptive_temp = entropy_temp_max - h_norm * (entropy_temp_max - entropy_temp_min)
-            next_logits /= max(1e-8, adaptive_temp)
-        else:
-            next_logits /= max(1e-8, temperature)
+            next_logits = logits[:, -1, :].float()
 
-        # Wavelet coherence: tighten sampling when topic drifts
-        effective_top_p = top_p
-        if prompt_fingerprint is not None and i > 0 and i % 16 == 0:
-            window_start = max(0, idx.size(1) - wavelet_coherence_window)
-            recent_ids = idx[:, window_start:]
-            recent_emb = _wavelet_emb_fn(recent_ids)
-            if recent_emb.size(1) >= (1 << wavelet_coherence_levels):
-                approx, _ = causal_haar_decompose(recent_emb, wavelet_coherence_levels)
-                current_fp = F.normalize(approx.mean(dim=1), dim=-1)
-                cos_sim = (prompt_fingerprint * current_fp).sum(dim=-1).item()
-                drift = 1.0 - cos_sim
-                coherence_drift_scores.append(drift)
-                drift_penalty = drift * wavelet_coherence_weight
-                effective_top_p = max(0.3, top_p - drift_penalty)
+            # Repetition penalty
+            if repetition_penalty != 1.0:
+                next_logits = apply_repetition_penalty(next_logits, idx, repetition_penalty)
 
-        # Top-p (nucleus) filtering
-        if effective_top_p < 1.0:
-            next_logits = top_p_filtering(next_logits, effective_top_p)
+            # Entropy tracking
+            if return_stats or entropy_adaptive:
+                raw_probs = torch.softmax(next_logits, dim=-1)
+                log_raw = torch.log(raw_probs + 1e-12)
+                entropy = -(raw_probs * log_raw).sum(dim=-1)
+                if return_stats:
+                    entropies_list.append(entropy[0].item())
 
-        # Lookahead reranking
-        if lookahead_k > 0:
-            topk_logits, topk_indices = torch.topk(
-                next_logits[0], k=min(lookahead_k, next_logits.size(-1)))
+            # Temperature (possibly adaptive)
+            if entropy_adaptive:
+                vocab_size = next_logits.size(-1)
+                max_entropy = math.log(vocab_size)
+                h_norm = entropy[0].item() / max_entropy
+                adaptive_temp = entropy_temp_max - h_norm * (entropy_temp_max - entropy_temp_min)
+                next_logits /= max(1e-8, adaptive_temp)
+            else:
+                next_logits /= max(1e-8, temperature)
 
-            saved_state = None
-            if hasattr(model, '_persistent_semantic_state') and model._persistent_semantic_state is not None:
-                saved_state = model._persistent_semantic_state.clone()
-            saved_count = getattr(model, '_persistent_token_count', 0)
+            # Wavelet coherence: tighten sampling when topic drifts
+            effective_top_p = top_p
+            if prompt_fingerprint is not None and i > 0 and i % 16 == 0:
+                window_start = max(0, idx.size(1) - wavelet_coherence_window)
+                recent_ids = idx[:, window_start:]
+                recent_emb = _wavelet_emb_fn(recent_ids)
+                if recent_emb.size(1) >= (1 << wavelet_coherence_levels):
+                    approx, _ = causal_haar_decompose(recent_emb, wavelet_coherence_levels)
+                    current_fp = F.normalize(approx.mean(dim=1), dim=-1)
+                    cos_sim = (prompt_fingerprint * current_fp).sum(dim=-1).item()
+                    drift = 1.0 - cos_sim
+                    coherence_drift_scores.append(drift)
+                    drift_penalty = drift * wavelet_coherence_weight
+                    effective_top_p = max(0.3, top_p - drift_penalty)
 
-            best_score = float('-inf')
-            best_candidate = topk_indices[0]
-            for cand_idx in range(topk_indices.size(0)):
-                candidate = topk_indices[cand_idx]
+            # Top-p (nucleus) filtering
+            if effective_top_p < 1.0:
+                next_logits = top_p_filtering(next_logits, effective_top_p)
+
+            # Lookahead reranking
+            if lookahead_k > 0:
+                topk_logits, topk_indices = torch.topk(
+                    next_logits[0], k=min(lookahead_k, next_logits.size(-1)))
+
+                saved_state = None
+                if hasattr(base_model, '_persistent_semantic_state') and base_model._persistent_semantic_state is not None:
+                    saved_state = base_model._persistent_semantic_state.clone()
+                saved_count = getattr(base_model, '_persistent_token_count', 0)
+
+                best_score = float('-inf')
+                best_candidate = topk_indices[0]
+                for cand_idx in range(topk_indices.size(0)):
+                    candidate = topk_indices[cand_idx]
+                    if saved_state is not None:
+                        base_model._persistent_semantic_state = saved_state.clone()
+                        base_model._persistent_token_count = saved_count
+                    score = _score_lookahead(
+                        model, idx, candidate, lookahead_depth,
+                        context_len, use_amp, amp_dtype)
+                    cand_log_prob = torch.log_softmax(next_logits, dim=-1)[0, candidate].item()
+                    score += cand_log_prob
+                    if score > best_score:
+                        best_score = score
+                        best_candidate = candidate
+
                 if saved_state is not None:
-                    model._persistent_semantic_state = saved_state.clone()
-                    model._persistent_token_count = saved_count
-                score = _score_lookahead(
-                    model, idx, candidate, lookahead_depth,
-                    context_len, use_amp, amp_dtype)
-                cand_log_prob = torch.log_softmax(next_logits, dim=-1)[0, candidate].item()
-                score += cand_log_prob
-                if score > best_score:
-                    best_score = score
-                    best_candidate = candidate
+                    base_model._persistent_semantic_state = saved_state
+                    base_model._persistent_token_count = saved_count
 
-            if saved_state is not None:
-                model._persistent_semantic_state = saved_state
-                model._persistent_token_count = saved_count
+                idx_next = best_candidate.view(1, 1)
+                if return_stats:
+                    log_prob = torch.log_softmax(next_logits, dim=-1)
+                    log_probs_list.append(log_prob[0, best_candidate].item())
+            else:
+                probs = torch.softmax(next_logits, dim=-1)
+                idx_next = torch.multinomial(probs, num_samples=1)
+                if return_stats:
+                    log_prob = torch.log_softmax(next_logits, dim=-1)
+                    log_probs_list.append(log_prob[0, idx_next[0, 0]].item())
 
-            idx_next = best_candidate.view(1, 1)
-            if return_stats:
-                log_prob = torch.log_softmax(next_logits, dim=-1)
-                log_probs_list.append(log_prob[0, best_candidate].item())
-        else:
-            probs = torch.softmax(next_logits, dim=-1)
-            idx_next = torch.multinomial(probs, num_samples=1)
-            if return_stats:
-                log_prob = torch.log_softmax(next_logits, dim=-1)
-                log_probs_list.append(log_prob[0, idx_next[0, 0]].item())
-
-        idx = torch.cat((idx, idx_next), dim=1)
-
-        # FwPKM fast weights now update INSIDE the layer's forward, chunk by chunk
-        # (2026-07-28 rewrite), so generation needs no explicit update call: every
-        # forward already writes after reading. Nothing to do here.
+            idx = torch.cat((idx, idx_next), dim=1)
+    finally:
+        if hasattr(base_model, 'decompose_bypass_cross_window'):
+            base_model.decompose_bypass_cross_window = _prev_cwb
+        if hasattr(base_model, 'reset_semantic_state'):
+            base_model.reset_semantic_state()
 
     text = enc.decode(idx[0].tolist())
     generated_ids = idx[0, prompt_len:].tolist()
@@ -751,6 +791,9 @@ def main():
                         help="Shortcut: activates all quantize strategies at 8 bits across all components (mixer, MLP, lifting, embedding).")
     parser.add_argument("--ptq8", action="store_true", dest="quantize8",
                         help="Alias for --quantize8: activates all quantize strategies at 8 bits across all components.")
+    parser.add_argument("--no_stream", action="store_true",
+                        help="Disable O(1) ring-buffer streaming decode and fall back to "
+                             "full-window recompute per token.")
     parser.add_argument("--mixer_recurrence_inference_steps", "--infer_n", type=int, default=None,
                         help="Eval-only: run this many outer mixer-recurrence steps instead of "
                              "the trained count (train deep, infer shallow). Clamped to [1, trained]. "
@@ -949,6 +992,7 @@ def main():
         fwpkm_inference_updates=args.fwpkm_inference_updates,
         fwpkm_update_lr=args.fwpkm_update_lr,
         fwpkm_chunk_size=args.fwpkm_chunk_size,
+        use_streaming=not args.no_stream,
     )
 
     log("")

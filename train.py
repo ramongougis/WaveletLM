@@ -1518,29 +1518,25 @@ def train():
         # Optimizer
         optimizer_name = config.get('optimizer', 'Adagrad')
         weight_decay = config.get('weight_decay', 0.0)
-        if optimizer_name == 'Adagrad':
-            # Surgical weight-decay exclusion for SPARSITY/SHRINKAGE parameters
-            # (Finding 12, 2026-07-25). `lam_raw` inits at -10 — far from zero — so
-            # weight decay drags it toward 0, which RAISES softplus(lam_raw). Measured:
-            # lambda moved ~1,500x from init with a ~0.4% spread across all 81,920 cells
-            # — the uniformity of an optimizer force, not of learned per-channel
-            # sparsity, and it cost BPB. Any parameter whose job is to express sparsity
-            # must therefore be decay-free, or the optimizer sets the dial instead of us.
-            _nodecay_pat = ('coeff_shrink.lam_raw', 'coeff_shrink.gamma',
-                            'coeff_shrink.theta')
-            _decay_p, _nodecay_p = [], []
-            for _n, _p in model.named_parameters():
-                if not _p.requires_grad:
-                    continue
-                (_nodecay_p if any(_k in _n for _k in _nodecay_pat) else _decay_p).append(_p)
-            if _nodecay_p and weight_decay > 0:
-                param_groups = [{'params': _decay_p, 'weight_decay': weight_decay},
-                                {'params': _nodecay_p, 'weight_decay': 0.0}]
-                logger.log(f"[Optimizer] weight decay EXCLUDED from {len(_nodecay_p)} "
-                           f"shrinkage/sparsity tensors (Finding 12)")
-            else:
-                param_groups = model.parameters()
+        # Surgical weight-decay exclusion for SPARSITY/SHRINKAGE parameters
+        # (Finding 12, 2026-07-25). Built before the optimizer branch so both
+        # Adagrad and AdamW share it cleanly (fixing AdamW UnboundLocalError).
+        _nodecay_pat = ('coeff_shrink.lam_raw', 'coeff_shrink.gamma',
+                        'coeff_shrink.theta')
+        _decay_p, _nodecay_p = [], []
+        for _n, _p in model.named_parameters():
+            if not _p.requires_grad:
+                continue
+            (_nodecay_p if any(_k in _n for _k in _nodecay_pat) else _decay_p).append(_p)
+        if _nodecay_p and weight_decay > 0:
+            param_groups = [{'params': _decay_p, 'weight_decay': weight_decay},
+                            {'params': _nodecay_p, 'weight_decay': 0.0}]
+            logger.log(f"[Optimizer] weight decay EXCLUDED from {len(_nodecay_p)} "
+                       f"shrinkage/sparsity tensors (Finding 12)")
+        else:
+            param_groups = [p for p in model.parameters() if p.requires_grad]
 
+        if optimizer_name == 'Adagrad':
             adagrad_initial_accum = config.get('optimizer_initial_accumulator_value', 0)
             adagrad_lr_decay = config.get('optimizer_lr_decay', 0)
             optimizers = [torch.optim.Adagrad(
@@ -1611,6 +1607,14 @@ def train():
             )
         else:
             raise ValueError(f"Unknown optimizer: {optimizer_name}")
+
+        # Record each param group's base peak LR so multi-optimizer setups (e.g.
+        # Muon + AdamW with a distinct muon_adamw_lr) scale proportionally under
+        # warmup/cosine decay instead of overwriting every group to config['lr'].
+        _base_peak_lr = max(float(config['lr']), 1e-12)
+        for opt in optimizers:
+            for pg in opt.param_groups:
+                pg.setdefault('base_lr', float(pg['lr']))
 
         # GradScaler for fp16 only
         use_scaler = use_amp and amp_dtype_str != 'bf16'
@@ -1720,9 +1724,10 @@ def train():
                         initial=first_step, total=steps_per_epoch)
             for step in pbar:
                 lr = get_lr(global_step, config, total_steps, warmup_steps)
+                lr_scale = lr / _base_peak_lr
                 for opt in optimizers:
                     for param_group in opt.param_groups:
-                        param_group['lr'] = lr
+                        param_group['lr'] = param_group.get('base_lr', _base_peak_lr) * lr_scale
 
                 for opt in optimizers:
                     opt.zero_grad(set_to_none=True)
@@ -1953,7 +1958,10 @@ def train():
         model.load_state_dict(new_state_dict, strict=True)
         logger.log("Best model loaded.")
     except Exception as e:
-        logger.log(f"Could not load best model: {e}")
+        logger.log(f"[ERROR] Could not load best model from {best_model_path}: {e}")
+        raise RuntimeError(
+            f"Refusing to benchmark/generate on uninitialized weights after failed load of {best_model_path}"
+        ) from e
 
     model.eval()
 
