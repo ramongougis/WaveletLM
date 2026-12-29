@@ -1827,8 +1827,7 @@ Because the lifting scheme is literally predict-then-update, detail coefficients
 
 The claim is falsifiable, and we tested it against the model's own next-token NLL. Correlation with per-scale coefficient flow: **s2 +0.389, s1 +0.387, s0 +0.363**, decaying through s3–s6, and **s7 −0.022**. So prediction error is carried at **coarse-to-mid scales, and the finest band carries none of it** — s7 tracks local orthography, which moves whether or not the model is struggling.
 
-The same measurement yields each band's **timescale**. Under a Gaussian reading the flow/magnitude ratio gives lag-1 autocorrelation $`\rho = 1 - r^2/2`$, so **$`
-ho \approx 0.41`$ at the coarsest detail band down to $`\approx 0.07`$ at the finest** — coarse bands integrate across tokens, fine bands are effectively memoryless. And the positions where the code moves hardest are **paragraph and section boundaries**, peaking in the approximation band every time.
+The same measurement yields each band's **timescale**. Under a Gaussian reading the flow/magnitude ratio gives lag-1 autocorrelation $`\rho = 1 - r^2/2`$, so **$`\rho \approx 0.41`$ at the coarsest detail band down to $`\approx 0.07`$ at the finest** — coarse bands integrate across tokens, fine bands are effectively memoryless. And the positions where the code moves hardest are **paragraph and section boundaries**, peaking in the approximation band every time.
 
 That last point independently corroborates the *structural* half of a claim we had withdrawn: an earlier candidate "monosemantic" channel fired at sentence-final periods and clause boundaries. Tail-ownership was the wrong evidence for it, but a separate instrument confirms boundaries really are salient in the coarse bands.
 
