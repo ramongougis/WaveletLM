@@ -20,8 +20,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from model import WaveletLM
-from generate import load_checkpoint
+try:
+    from model import WaveletLM
+    from generate import load_checkpoint
+    _HAS_V1 = True
+except ImportError:
+    WaveletLM = None
+    load_checkpoint = None
+    _HAS_V1 = False
 from waveletlm_v2 import CUDAGraphStreamRunner, WaveletLMv2, WaveletLMv2Config
 
 
@@ -31,6 +37,9 @@ def test1_real_73m_gpu_benchmark():
     print("=" * 88, flush=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     run_dir = ROOT / "logs" / "wikitext-103_2026-07-12_14-20-46"
+    if (not _HAS_V1) or (not (run_dir / "best_model.pt").exists()):
+        print("  [Skip Test 1: legacy v1 model.py / 73M v1 checkpoint archived under OLD/v1_legacy/]")
+        return
     cfg = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     ckpt = str(run_dir / "best_model.pt")
 

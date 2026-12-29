@@ -548,7 +548,10 @@ class WaveletLMv2(nn.Module):
         for layer in self.layers:
             if self.cfg.gradient_checkpointing and self.training:
                 from torch.utils.checkpoint import checkpoint
-                x, state = checkpoint(layer, x, state, ple, use_reentrant=False)
+                # Non-reentrant checkpointing mismatches saved-tensor metadata inside @torch.jit.script
+                # scans (GatedDeltaNet); use reentrant checkpointing on DeltaNet blocks.
+                use_reent = layer.deltanet is not None
+                x, state = checkpoint(layer, x, state, ple, use_reentrant=use_reent)
             else:
                 x, state = layer(x, prev_state=state, tok_emb=ple)
 

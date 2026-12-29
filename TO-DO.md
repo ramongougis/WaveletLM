@@ -73,6 +73,7 @@
 - [Downstream Transfer Fine-Tuning](#downstream-transfer-fine-tuning)
 - [Instruction-Tuning Chat Demo](#instruction-tuning-chat-demo)
 - [Pretraining Data Blend](#pretraining-data-blend)
+- [Cross-Project Architecture Fusion: WaveletLM + OCV + EXARCH / PKMedit](#cross-project-architecture-fusion-waveletlm--ocv--exarch--pkmedit)
 - [Other Post-Release Plans](#other-post-release-plans)
 
 <p align="center">
@@ -2269,6 +2270,18 @@ For **code**: HumanEval pass@1 (~15–20% = starts being useful). **Lead with an
 | 15–25 (2.7–3.2) | GPT-2-XL / Neo | coherent; simple completion; **post-SFT = toy chatbot** |
 | 10–15 (2.3–2.7) | Pythia-1B | basic QA + simple instructions after SFT; trivial code — *borderline useful* |
 | 7–10 (1.9–2.3) | SmolLM2-1.7B / Qwen-1.5B | **genuinely useful small assistant**; decent common-pattern code |
+
+<p align="center">
+  <img src="assets/divider.svg" alt="" width="50%" height="1"/>
+</p>
+
+### Cross-Project Architecture Fusion: WaveletLM + OCV + EXARCH / PKMedit
+
+A long-horizon architectural synthesis combining the complementary strengths of all four projects into a unified, auditable, edge-efficient stack:
+
+- **Core Latent Reasoner — WaveletLM v2 (Spectral + Gated DeltaNet Hybrid):** Provides continuous generalization, multi-scale sequence representation, and `O(1)` constant-memory CUDA-Graph streaming decode (`54–63 tok/s` on consumer GPUs).
+- **Behavioral Steering & Safety — OCV (`Objective Concept Vectors`):** Attaches hot-swappable, benign-dormant `.safetensors` activation packs directly onto WaveletLM's mid-depth residual stream (with the unique bonus of **frequency-band interpretability**—testing whether steering coarse vs. fine wavelet scales cleanly separates discourse-level alignment from local syntax!).
+- **Auditable, Zero-Hallucination Memory — EXARCH and/or PKMedit:** Grounds factual recall and syntactic provenance outside opaque weights—using **EXARCH** (0-parameter Minimalist Merge-tree Hopf algebra with 100% corpus provenance and `O(1)` exact deletions) and/or **PKMedit** (`0.02 ms` in-VRAM hot-swappable knowledge memory decks) so knowledge can be inspected, patched, or deleted instantaneously without retraining.
 
 <p align="center">
   <img src="assets/divider.svg" alt="" width="50%" height="1"/>

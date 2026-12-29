@@ -69,69 +69,54 @@ pip install "torch>=2.11" "datasets<3.0" tiktoken sentencepiece tqdm torchao num
 
 ## Training
 
-Run:
+WaveletLM v2 lives in the standalone [`waveletlm_v2/`](waveletlm_v2/) package (`model.py`, `deltanet.py`, `train_v2.py`, `verify_v2.py`), removing legacy v1 ablation clutter while adding optional **Gated DeltaNet** associative-memory layers, `fp32`-guarded lifting reconstruction, and **CUDA-Graph `O(1)` streaming decode**. *(Pre-v2 legacy training scripts, `config.json`, `runs.md`, `plans/`, and historical April–August 2026 logs are archived in earlier git history prior to the v2 cleanup.)*
 
 ```bash
-python train.py
+# Train WaveletLM v2 Micro (24.9M) + Gated DeltaNet [2,6] on WikiText-103 (fits 6 GB VRAM)
+python waveletlm_v2/train_v2.py --preset micro --dataset wikitext-103 --max-train-tokens 4000000 --deltanet --deltanet-layers 2,6 --mbs 8 --grad-accum 1 --optimizer Adagrad --lr 0.035
+
+# Train WaveletLM v2 Mini (73.4M) + Gated DeltaNet [2,6] on WikiText-103 (fits 6 GB VRAM with --grad-ckpt)
+python waveletlm_v2/train_v2.py --preset mini --dataset wikitext-103 --max-train-tokens 4000000 --deltanet --deltanet-layers 2,6 --mbs 8 --grad-accum 1 --grad-ckpt --optimizer Adagrad --lr 0.03
+
+# Run standalone v2 verification suite (Gated DeltaNet MQAR, L=16 fp16 stability, CUDA-Graph O(1) parity)
+python waveletlm_v2/verify_v2.py
 ```
 
-`config.json` replicates the shipping **WaveletLM Small (`239.09M`, fully spectral)** WikiText-103 run ([log](logs/wikitext-103_2026-07-04_07-03-39/log.txt), `0.9805` sliding BPB / `36.2` word-level PPL in 5 epochs). For the smaller **WaveletLM Mini (`72.89M`)** deployment tier (`0.9797` BPB in 40 epochs, `1,252 MiB` inference VRAM), see [`logs/wikitext-103_2026-07-15_10-53-46/config.json`](logs/wikitext-103_2026-07-15_10-53-46/config.json).
-
-Key config options:
+Key v2 architectural defaults (see [`waveletlm_v2/model.py`](waveletlm_v2/model.py) and [`waveletlm_v2/train_v2.py`](waveletlm_v2/train_v2.py)):
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `C` | 1024 | Channel width (width-agnostic with `mixer_transform: "identity"`; power-of-2 only required for optional FWHT) |
-| `layers` | 10 | Number of fully spectral WaveletLM blocks |
-| `levels` | 7 | Causal lifting wavelet decomposition levels (`S = levels + 1 = 8` scales) |
+| `--preset` | `mini` | Architecture tier: `micro` (`C=256`, `L=8`, `24.8M`), `mini` (`C=512`, `L=10`, `73.4M`), `small` (`C=1024`, `L=10`, `239M`) |
+| `levels` | 7 | Causal lifting wavelet decomposition levels (`S = levels + 1 = 8` scales, `fp32`-guarded inverse lifting) |
 | `mlp_expansion` | 0 | Feed-forward MLP disabled by default (`0` = fully spectral core) |
-| `skip_proj_out` | True | Omit per-layer output projection (improves BPB at `C >= 1024` and saves 10.5M params) |
-| `mixer_transform` | `"identity"` | Per-scale spectral transform (`"identity"` by default; `"fwht"`, `"dht"`, `"dct"` optional) |
-| `wavelet_crawl_k` | 33 | Learned causal dilation mixing window per level (implemented via exact depthwise `F.conv1d`) |
-| `wavelet_decomp_norm` / `recon_norm` | True / True | Per-scale LayerNorms bounding lifting coefficients before/after mixing |
+| `--deltanet` / `--deltanet-layers` | Optional (`2,6`) | Adds chunkwise-parallel **Gated DeltaNet** linear-attention branches (`+0.55%` params) for exact in-context recall (`MQAR: 2.9% -> 100%`) |
+| `wavelet_crawl_k` | 33 | Learned causal dilation mixing window per level via exact depthwise `F.conv1d` |
 | `tie_embedding_to_lm_head` | True | Share token embedding and LM head weights |
-| `block_size` | 256 | Training context length |
-| `epochs` | 5 | Training epochs |
-| `micro_batch_size` | 8 | Per-step batch size (scale to fit VRAM) |
-| `grad_accum` | 1 | Gradient accumulation; effective batch = `micro_batch_size × grad_accum` |
-| `lr` | 0.05 | Peak learning rate (`~48/C` Adagrad-tuned; reduce substantially if switching to AdamW) |
-| `weight_decay` | 2e-6 | L2 weight decay (automatically excluded from `coeff_shrink` sparsity params) |
-| `warmup_fraction` | 0.3 | Fraction of total steps spent in LR warmup |
-| `dropout_lm_head` | 0.216 | LM-head dropout (`embedding=0.18`, `mixer=0.09`, `projection=0.09`) |
-| `dataset` | wikitext-103 | HuggingFace dataset ID (`wikitext-103`, `pg19`, `pile`) |
-| `seed` | 1337 | RNG seed (e.g. for variance studies) |
-| `compile` | True | Enable `torch.compile`; disable when debugging |
+| `block_size` | 256 | Training context length (`O(1)` streaming generalizes to 32k–65k+ at inference) |
+| `--mbs` / `--grad-accum` | `8` / `1` | Micro-batch size & gradient accumulation (`--grad-ckpt` fits Mini 73M in ~1.0 GB VRAM) |
+| `--optimizer` / `--lr` | `Adagrad` / `0.03–0.035` | Batch-scaled Adagrad with `warmup=0.30` and shipping dropouts (`emb=0.18, mix=0.09, proj=0.09, head=0.216`) |
+| `--dataset` | `wikitext-103` | Dataset cache (`wikitext-103`, `pg19`, `pile`) |
 
-Training logs, checkpoints, and configs are saved to `logs/<dataset>_<timestamp>/`. Results from all runs are tracked in [`runs.md`](runs.md). Drop `epochs` to `1` for a quick smoke test.
+v2 training runs save `results_v2.json` and checkpoints under `logs/v2_<preset>_<dataset>_<timestamp>/`.
 
 
 ## Inference
 
-Obtain weights from [HuggingFace](https://huggingface.co/anarmorarm/WaveletLM/tree/main), then pass `best_model_pg-19.pt`, `best_model_wikitext-103.pt`, or any local checkpoint under `logs/<run>/best_model.pt` to `generate.py`.
+`WaveletLMv2` supports **bit-exact `O(1)`-per-token ring-buffer streaming decode** accelerated via **`CUDAGraphStreamRunner`** (`54.0 tok/s` for Mini `73.4M` and `62.8 tok/s` for Micro `24.9M` on a 6 GB RTX 2060, with `~2.86 MiB` constant fp16 streaming cache regardless of context length). Legacy v1 checkpoints (`best_model_pg-19.pt`, `best_model_wikitext-103.pt` on [HuggingFace](https://huggingface.co/anarmorarm/WaveletLM/tree/main)) can be loaded directly into `WaveletLMv2.from_v1_checkpoint(...)`.
 
-- **WaveletLM Mini (`72.89M`, WikiText-103):** `1,252 MiB` inference VRAM ([generations](logs/wikitext-103_2026-07-15_10-53-46/generations.txt)), `2.86 MiB` constant fp16 streaming ring-buffer cache.
-- **WaveletLM Legacy PG-19 (`808M`):** `5,266 MiB` inference VRAM, `28.3 tok/s` eager full-window on an RTX 5090 ([benchmark](logs/pg19_2026-04-25_13-34-46/benchmark.txt)).
-- **WaveletLM Legacy WikiText-103 (`883M`):** `5,730 MiB` inference VRAM, `28.8 tok/s` eager full-window on an RTX 5090 ([log](logs/wikitext-103_2026-04-22_01-36-47/log.txt)).
+- **WaveletLM v2 Mini + DeltaNet (`73.41M`, WikiText-103):** `54.0 tok/s` CUDA-Graph `O(1)` streaming on RTX 2060 (`2.86 MiB` flat fp16 cache).
+- **WaveletLM v1 Mini (`72.89M`, WikiText-103, 40 epochs):** `1,252 MiB` inference VRAM, `0.9797` sliding BPB / `36.1` word-level PPL.
+- **WaveletLM Legacy PG-19 (`808M`) / WikiText-103 (`883M`):** `5,266–5,730 MiB` inference VRAM, `28.3–28.8 tok/s` eager full-window on an RTX 5090.
 
-Recommended commands:
+```python
+from waveletlm_v2 import CUDAGraphStreamRunner, WaveletLMv2
 
-```bash
-# PG-19 (O(1) ring-buffer streaming decode enabled automatically)
-python generate.py --checkpoint best_model_pg-19.pt --strategies \
-    --prompt "Your prompt here"
-
-# WikiText-103
-python generate.py --checkpoint best_model_wikitext-103.pt --strategies \
-    --prompt "Your prompt here"
+# Load a legacy v1 or native v2 checkpoint and stream at O(1) memory/step via CUDA Graphs
+model = WaveletLMv2.from_v1_checkpoint("best_model_wikitext-103.pt", cfg, vocab_size=50257, device="cuda").eval()
+runner = CUDAGraphStreamRunner(model, batch_size=1, device="cuda")
 ```
 
-Default generation:
-
-```bash
-python generate.py --checkpoint best_model_pg-19.pt
-```
-
-**Controlling generation context length & streaming decode:** By default, `generate.py` automatically uses **bit-exact $O(1)$-per-token ring-buffer streaming** (`--no_stream` to disable), which prefills the prompt once and decodes each new token in constant time and constant cache VRAM (`~2.86 MiB` fp16 for Mini `73M`). If you pass `--no_stream` or cap `--generation_max_context` below `prompt_len + num_tokens`, generation falls back to full-window recompute (`~0.8 MiB/token` on long prompts; see [Block-Size Extension & Length Generalization](TO-DO.md#block-size-extension--length-generalization)).
+**Controlling generation context length & streaming decode:** Every causal lifting level depends only on a bounded lag window (`max_d` ≤ `144` for `levels=7, K=33`), and each optional Gated DeltaNet branch maintains a fixed-size `O(d_k × d_v)` recurrent state matrix, so streaming decode runs in constant time and constant memory for arbitrarily long contexts.
 
 ```bash
 # long prompt, ingested in full via O(1) streaming cache:
@@ -190,14 +175,14 @@ PTQ effects:
 - +0.0001 BPB hit (negligible performance impact)
 - Shares quantized embedding/LM-head weights cleanly via `TiedQuantizedLMHead` (no embedding duplication)
 - ~50% less checkpoint file size
-- ~12% less tok/s currently (fake-quant dequantizes to fp16 per step); expected 1.4–2.2× faster with bit-packed kernels. See [Bit-Packed PTQ Kernels](TO-DO.md#bit-packed-ptq-kernels) and [`runs.md`](runs.md#post-release-bit-packed-ptq-kernels).
+- ~12% less tok/s currently (fake-quant dequantizes to fp16 per step); expected 1.4–2.2× faster with bit-packed kernels. See [Bit-Packed PTQ Kernels](TO-DO.md#bit-packed-ptq-kernels).
 
 
 ## Sample Generations
 
 ### PG-19
 
-Selections from the [PG-19 best run's generations log](https://github.com/ramongougis/WaveletLM/blob/main/logs/pg19_2026-04-25_13-34-46/generations.txt):
+Selections from the legacy PG-19 best run's generations log *(archived in git history prior to the v2 cleanup)*:
 
 
 **Sample A** with prompt "The history of":
@@ -305,7 +290,7 @@ Randomly selected naive sample (without `--strategies`) out of 20.
 
 ### WikiText-103
 
-Selections from the [WikiText-103 best run's generations log](https://github.com/ramongougis/WaveletLM/blob/main/logs/wikitext-103_2026-04-22_01-36-47/generations.txt):
+Selections from the legacy WikiText-103 best run's generations log *(archived in git history prior to the v2 cleanup)*:
 
 **Sample A** with prompt "The history of":
 
@@ -517,12 +502,12 @@ $`\displaystyle \hat{x} = \mathrm{LN}_f\big(x^{(L)}\big), \qquad z = \mathrm{Dro
 
 ### Backward Pass
 
-The adjoint of each forward step: the gradients' structure, and where the [wavelet-domain optimizer](plans/wavelet_optimizer.md) would act on them.
+The adjoint of each forward step: the gradients' structure, and where a wavelet-domain optimizer (GWT) would act on them.
 
 <details>
 <summary><b>Expand</b></summary>
 
-The gradient flow is the adjoint of each step above; it is written out here because the wavelet-domain optimizer ([plans/wavelet_optimizer.md](plans/wavelet_optimizer.md)) acts on these weight gradients, and *which* of them to compress depends on their structure.
+The gradient flow is the adjoint of each step above; it is written out here because a wavelet-domain optimizer acts on these weight gradients, and *which* of them to compress depends on their structure.
 
 Cross-entropy at the head gives the familiar residual, and the **tied matrix $`W`$ receives two structurally different gradients**:
 
@@ -550,7 +535,7 @@ $`\displaystyle \nabla_{U_k}\mathcal{L} = \sum_{\ell=1}^{L}\Big(\nabla_{U_k}^{\t
 
 </div>
 
-So the **GWT-compressible surface** is $`\{\,M_s, G_s, U_s, V_s\ (\text{mixers}),\ P_k, U_k\ (\text{shared lifting})\,\}`$ — dense, structured, and either per-layer or summed across layers — while the tied $`W`$ stays full-rank. (The former $`W_o`$ projection has since been removed from the architecture entirely.) This is exactly the placement argued for in the [optimizer plan](plans/wavelet_optimizer.md).
+So the **GWT-compressible surface** is $`\{\,M_s, G_s, U_s, V_s\ (\text{mixers}),\ P_k, U_k\ (\text{shared lifting})\,\}`$ — dense, structured, and either per-layer or summed across layers — while the tied $`W`$ stays full-rank. (The former $`W_o`$ projection has since been removed from the architecture entirely.)
 
 </details>
 
@@ -610,7 +595,7 @@ Optional features are those which are OFF by default:
 
 Additional optional features, OFF by default, are also considered relatively minor in scope or importance:
 
-- Data-dependent EMA decompose-bypass (`decompose_bypass_ema`): σ-gated adaptive IIR replacement for the cumulative running mean. Promising at 1 epoch (-0.30 nats val loss), regressed at 5 epochs (BPB 1.0226 vs 1.0201 baseline). Rejected for release; investigation plan in [plans/ema_post_release.md](plans/ema_post_release.md).
+- Data-dependent EMA decompose-bypass (`decompose_bypass_ema`): σ-gated adaptive IIR replacement for the cumulative running mean. Promising at 1 epoch (-0.30 nats val loss), regressed at 5 epochs (BPB 1.0226 vs 1.0201 baseline). Rejected for release.
 - Stable-parametrization master flag (`stable_parametrization`)
 - Spectral-norm constraint on mixer weights (`stab_spectral_norm`)
 - MLP final-layer variance scaling (`stab_ff_scaling`)
@@ -639,14 +624,32 @@ Additional optional features, OFF by default, are also considered relatively min
 
 ## Results
 
+### WaveletLM v2 Controlled Scaling & Gated DeltaNet Ablation (WikiText-103, `4M` tokens)
+
+Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`waveletlm_v2/`](waveletlm_v2/) engine (`T=256`, `seed=1337`, Adagrad, `4M` training tokens = ~3.3% of one WT-103 epoch, zero NaNs):
+
+| Model Variant | Params | Val Loss (↓) | Test BPB (↓) | Token PPL (↓) | Word PPL (↓) | `O(1)` CUDA-Graph Decode | Log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v2 Micro** (Pure Spectral) | 24.77M | 5.3020 | 1.6968 | 200.48 | 497.17 | 60.2 tok/s | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_14-38-43/results_v2.json) |
+| **v2 Micro + DeltaNet `[2,6]`** | 24.91M | 5.2812 | 1.6948 | 199.20 | 493.45 | **62.8 tok/s** | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_15-46-58/results_v2.json) |
+| **v2 Mini + DeltaNet `[2,6]`** | **73.41M** | **5.1569** | **1.6500** | **173.21** | **418.92** | **54.0 tok/s** | [`results_v2.json`](logs/v2_mini_wikitext-103_2026-12-29_17-23-31/results_v2.json) |
+
+Adding Gated DeltaNet branches at layers `[2,6]` (`+0.55%` params) solved synthetic MQAR associative recall (`2.9% → 100.0%`), improved every real-text WikiText-103 metric (`-3.72` Word PPL on Micro), and scaled cleanly to Mini `73.41M` (`-74.53` Word PPL / `-15.1%` at the exact same `4M`-token budget) while preserving `O(1)` constant-memory streaming decode.
+
+---
+
+### Full-Budget Historical Benchmarks (v1 Spectral Core)
+
 It is important to note that WaveletLM has **not** yet been fully optimized. Areas pending further improvement include:
 
-- dropout parameters, which were tuned once for C=1024 and 5 epochs, then reused everywhere unswept due to limited compute. Per-size regularization sweeps are deferred to the data-rich regime per the [Release Pipeline](TO-DO.md#release-pipeline). It is holding well beyond its design point: with the 40-epoch WaveletLM Mini (C=512) version, the train/val gap is 0.38 with val flat but never rising ([log](logs/wikitext-103_2026-07-15_10-53-46/log.txt));
+- dropout parameters, which were tuned once for C=1024 and 5 epochs, then reused everywhere unswept due to limited compute. Per-size regularization sweeps are deferred to the data-rich regime per the [Release Pipeline](TO-DO.md#release-pipeline). It is holding well beyond its design point: with the 40-epoch WaveletLM Mini (C=512) version, the train/val gap is 0.38 with val flat but never rising;
 - weight decay has not been swept;
-- every headline result is a **single seed** (see the [3-seed variance study](runs.md#3-seed-variance-study-l2-c2048-20x-dropout-5-epochs) for the measured spread at a smaller config);
+- every headline result is a **single seed**;
 - all models train and evaluate at a **256-token context**, the shortest amongst any competing model in every comparison table below;
 - parameter compression (PTQ) is reserved for post-release;
 - the remaining WikiText-103 headroom is bounded and measured: the fitted data law at C=512 (`L(E) ≈ 0.962 + 0.276·E^(−0.76)`, as derived in the [Release Pipeline](TO-DO.md#release-pipeline)) puts the dataset's ceiling near 0.96 BPB. The larger lever from here is fresh data, not more passes or tighter regularization. As such, our next scheduled runs will train on PG-19 and The Pile.
+
+*(Note: historical v1 training logs and `runs.md` referenced below are archived in git history prior to the v2 cleanup.)*
 
 My current run budget is limited. Other researchers are encouraged to train the model with these and other improvements to more accurately gauge its potential performance.
 
@@ -672,11 +675,11 @@ Context and epoch derivations from source papers:
 - **Block-Recurrent Transformer**: Context: `4,096-token segments + 512-vector recurrent state`, trained for 500k steps. Epoch count cannot be derived because the batch size was not reported.
 - **Perceiver AR**: `~200k steps per batch × 2048 batches ≈ 420B tokens`; `420B / 2B PG-19 tokens ≈ 210 epochs` at `4,096-token context`.
 
-§ **Word-level normalization (2026-07-20; calculation ours where marked, method per the dataset's definition).** Rae et al. define PG-19's metric verbatim: *"one calculates the total cross-entropy loss … using a chosen tokenization scheme, and then one normalizes this value by the number of words"* — test n_words = **6,966,499** ([paper](https://arxiv.org/abs/1911.05507), §4.2). Our benchmarks compute loss per 32K-SentencePiece token (test = **9,197,032** SP tokens, [log](logs/pg19_2026-06-29_22-12-43/log.txt)), so the comparable figure is `PPL_word = exp(avg NLL per SP token × 9,197,032/6,966,499)` (ratio 1.3202). Earlier revisions listed our per-SP-token perplexities (27.40, 27.72) against word-level rows — flattering our placement; corrected here. **All BPB values are unaffected.** Unit status of other rows: CT/TXL are word-level by the source definition; Perceiver AR and Block-Recurrent report against Rae's baselines and are presumed word-level *(verification pending)*; **Hyena's unit is not stated retrievably in the source** — its 14.6 is on GPT-2 BPE tokens, and *if* per-token, converts to ≈34 word-level (shown as the table estimate; if the source's number is already word-level, its row would rank first at 14.6).
+§ **Word-level normalization (2026-07-20; calculation ours where marked, method per the dataset's definition).** Rae et al. define PG-19's metric verbatim: *"one calculates the total cross-entropy loss … using a chosen tokenization scheme, and then one normalizes this value by the number of words"* — test n_words = **6,966,499** ([paper](https://arxiv.org/abs/1911.05507), §4.2). Our benchmarks compute loss per 32K-SentencePiece token (test = **9,197,032** SP tokens), so the comparable figure is `PPL_word = exp(avg NLL per SP token × 9,197,032/6,966,499)` (ratio 1.3202). Earlier revisions listed our per-SP-token perplexities (27.40, 27.72) against word-level rows — flattering our placement; corrected here. **All BPB values are unaffected.** Unit status of other rows: CT/TXL are word-level by the source definition; Perceiver AR and Block-Recurrent report against Rae's baselines and are presumed word-level *(verification pending)*; **Hyena's unit is not stated retrievably in the source** — its 14.6 is on GPT-2 BPE tokens, and *if* per-token, converts to ≈34 word-level (shown as the table estimate; if the source's number is already word-level, its row would rank first at 14.6).
 
-† Per-SP-token sliding PPL 27.40 → **79.1 word-level-equivalent§**. See the [PG-19 pre-release run](runs.md#pg-19-pre-release-benchmark-best-seed-1-epoch) for full details and the [run log](logs/pg19_2026-04-25_13-34-46/log.txt). Increased regularization and training time are tracked in [`TO-DO.md`](TO-DO.md).
+† Per-SP-token sliding PPL 27.40 → **79.1 word-level-equivalent§**. Increased regularization and training time are tracked in [`TO-DO.md`](TO-DO.md).
 
-†† The pre-projection-removal release architecture (C=1024, L=10, no-MLP, tied head): **per-SP-token sliding PPL 27.72 → 80.3 word-level-equivalent§ / 1.0892 sliding BPB at 230.89M** ([log](logs/pg19_2026-06-29_22-12-43/log.txt)) yields a +0.32 per-SP-token PPL increase over the 808M version at **3.5× fewer params**, same 32K SentencePiece, and a *better* best val loss (3.5023 vs 3.5238; ranking follows the sliding metrics). A **fully spectral redo (P2, ~220M)** is queued — the projection removal that improved WT-103 by −0.0079 BPB is expected to carry — and more epochs/regularization remain as post-release headroom.
+†† The pre-projection-removal release architecture (C=1024, L=10, no-MLP, tied head): **per-SP-token sliding PPL 27.72 → 80.3 word-level-equivalent§ / 1.0892 sliding BPB at 230.89M** yields a +0.32 per-SP-token PPL increase over the 808M version at **3.5× fewer params**, same 32K SentencePiece, and a *better* best val loss (3.5023 vs 3.5238; ranking follows the sliding metrics). A **fully spectral redo (P2, ~220M)** is queued — the projection removal that improved WT-103 by −0.0079 BPB is expected to carry — and more epochs/regularization remain as post-release headroom.
 
 ‡ Hyena was trained with `block_size=16384` (64× WaveletLM's) and 8 epochs (8× WaveletLM's), with 153M params vs. WaveletLM's 231M Small / 808M legacy generation. Scaling context length and fresh-token budgets are tracked in [`TO-DO.md`](TO-DO.md).
 
@@ -710,20 +713,17 @@ Epoch derivations from source papers and released training scripts:
 - **Transformer-XL Large**: the released `wt103_large_tpu.sh` trains `4M steps × global batch 128 × 384-token targets ≈ 197B tokens ≈ ~1,900 epochs` — the SOTA run's TPU-cluster budget, ~380× WaveletLM's data exposure.
 - **S4**: follows the Baevski & Auli Transformer-baseline recipe; an explicit step/epoch count is not stated in the paper (n/s). Note the S4 paper reports **249M params / 20.95 PPL** for this result — within ~4% of WaveletLM Small's 239M, the closest parameter pairing in the table.
 
-‡ **Word-level normalization (2026-07-20; calculation ours, method per the field standard).** The word-level rows (Transformer-XL, S4) report perplexity per canonical WikiText-103 token (test = 245,569 tokens incl. one `<eos>` per line — [Merity et al. counts](https://arxiv.org/abs/1809.10853)), and GPT-2's zero-shot numbers follow the same convention via invertible de-tokenizers; the practice of renormalizing BPE-model perplexity by the *original* token count is documented explicitly in the Megatron-LM lineage ([paper](https://arxiv.org/abs/1909.08053), [fairseq formula](https://github.com/facebookresearch/fairseq/blob/main/examples/megatron_11b/README.md)). WaveletLM's benchmarks compute loss per GPT-2-BPE token (287,644 on this test set, measured from our cache), so the comparable figure is `PPL_word = exp(avg NLL per BPE token × 287,644/245,569)`. Earlier revisions of this table listed our per-BPE-token perplexities (Medium 20.04, Mini 21.34, Small 21.39) alongside word-level rows — flattering our placement; this revision corrects it. **BPB values everywhere are unaffected** (byte normalization is tokenizer-immune — why it is this repo's primary metric). Residual asymmetry, noted both ways: word-level baselines predict `<unk>` for out-of-vocabulary words (a concession), while our byte-exact BPE must spell rare words in full; and the word-level task's fixed 267K-vocab softmax differs structurally from BPE modeling. **De-tokenization:** GPT-2-family zero-shot evaluations first apply an invertible de-tokenizer that undoes WikiText's markup (` @-@ `, spaced punctuation, spaced headings); **WaveletLM trains and evaluates on the raw marked-up text**, so both sides are scored on the surface form matching their own training. Adopting the de-tokenized protocol would require retraining on de-tokenized text (an eval-time switch alone is not meaningful, since our models have only ever seen the marked-up form) — a cheap post-release arm that would likely *improve* our numbers; the de-tokenizer is implemented in [`tools/cross_eval.py`](tools/cross_eval.py) (`--detokenize`) for that purpose.
+‡ **Word-level normalization (2026-07-20; calculation ours, method per the field standard).** The word-level rows (Transformer-XL, S4) report perplexity per canonical WikiText-103 token (test = 245,569 tokens incl. one `<eos>` per line — [Merity et al. counts](https://arxiv.org/abs/1809.10853)), and GPT-2's zero-shot numbers follow the same convention via invertible de-tokenizers; the practice of renormalizing BPE-model perplexity by the *original* token count is documented explicitly in the Megatron-LM lineage ([paper](https://arxiv.org/abs/1909.08053), [fairseq formula](https://github.com/facebookresearch/fairseq/blob/main/examples/megatron_11b/README.md)). WaveletLM's benchmarks compute loss per GPT-2-BPE token (287,644 on this test set, measured from our cache), so the comparable figure is `PPL_word = exp(avg NLL per BPE token × 287,644/245,569)`. Earlier revisions of this table listed our per-BPE-token perplexities (Medium 20.04, Mini 21.34, Small 21.39) alongside word-level rows — flattering our placement; this revision corrects it. **BPB values everywhere are unaffected** (byte normalization is tokenizer-immune — why it is this repo's primary metric). Residual asymmetry, noted both ways: word-level baselines predict `<unk>` for out-of-vocabulary words (a concession), while our byte-exact BPE must spell rare words in full; and the word-level task's fixed 267K-vocab softmax differs structurally from BPE modeling. **De-tokenization:** GPT-2-family zero-shot evaluations first apply an invertible de-tokenizer that undoes WikiText's markup (` @-@ `, spaced punctuation, spaced headings); **WaveletLM trains and evaluates on the raw marked-up text**, so both sides are scored on the surface form matching their own training. Adopting the de-tokenized protocol would require retraining on de-tokenized text (an eval-time switch alone is not meaningful, since our models have only ever seen the marked-up form) — a cheap post-release arm that would likely *improve* our numbers.
 
-♭ **BPB column (bits per byte — the tokenizer-immune comparison; added 2026-07-22).** Because bytes are invariant to tokenization, BPB is the one metric that compares the word-level baselines and our BPE models on identical ground, with no normalization ratio to get wrong — which is exactly why it is this repo's primary metric. Our three rows report **measured sliding-window BPB directly from their logs** ([Medium](logs/wikitext-103_2026-06-27_19-28-04/log.txt), [Small](logs/wikitext-103_2026-07-04_07-03-39/log.txt), [Mini, 40 epochs](logs/wikitext-103_2026-07-15_10-53-46/log.txt)). The word-level rows are converted from their published word-PPL by `BPB = ln(PPL_word) / (ln 2 × bytes-per-word)`, with bytes-per-word = 1,296,370 / 245,569 = **5.2790** (raw test-set bytes / canonical words, measured from our cache); this is algebraically consistent with the ‡ normalization (our own PPLs back-convert to the measured BPBs to rounding). **The same `<unk>` asymmetry applies to the converted cells:** word-level models are not charged for spelling out-of-vocabulary words, so their BPB is a mild *under*estimate of true bits-per-byte — the honest gap to WaveletLM is therefore somewhat smaller than the raw column suggests, though on BPB the strongest baselines (Transformer-XL Large 0.7944, S4 0.8314) still lead Mini (0.9797) by a real margin.
+♭ **BPB column (bits per byte — the tokenizer-immune comparison; added 2026-07-22).** Because bytes are invariant to tokenization, BPB is the one metric that compares the word-level baselines and our BPE models on identical ground, with no normalization ratio to get wrong — which is exactly why it is this repo's primary metric. Our three rows report **measured sliding-window BPB directly from their logs**. The word-level rows are converted from their published word-PPL by `BPB = ln(PPL_word) / (ln 2 × bytes-per-word)`, with bytes-per-word = 1,296,370 / 245,569 = **5.2790** (raw test-set bytes / canonical words, measured from our cache); this is algebraically consistent with the ‡ normalization (our own PPLs back-convert to the measured BPBs to rounding). **The same `<unk>` asymmetry applies to the converted cells:** word-level models are not charged for spelling out-of-vocabulary words, so their BPB is a mild *under*estimate of true bits-per-byte — the honest gap to WaveletLM is therefore somewhat smaller than the raw column suggests, though on BPB the strongest baselines (Transformer-XL Large 0.7944, S4 0.8314) still lead Mini (0.9797) by a real margin.
 
-† C=2048 / L=10 / no-MLP, single seed: **sliding-window per-BPE-token PPL 20.04 → 33.5 word-level-equivalent‡** (non-overlapping 21.54) at a **256-token context** — 4× shorter than the 1024-context baselines — under only 5 epochs with light regularization ([log](logs/wikitext-103_2026-06-27_19-28-04/log.txt)). Earlier 3-seed L=2 headline: 23.8 per-token (mean 23.82).
+† C=2048 / L=10 / no-MLP, single seed: **sliding-window per-BPE-token PPL 20.04 → 33.5 word-level-equivalent‡** (non-overlapping 21.54) at a **256-token context** — 4× shorter than the 1024-context baselines — under only 5 epochs with light regularization. Earlier 3-seed L=2 headline: 23.8 per-token (mean 23.82).
 
-†† The Small release tier — C=1024 / L=10, **fully spectral** (no MLP, no per-layer projections; `skip_proj_out`), single seed: **sliding-window per-BPE-token PPL 21.39 → 36.2 word-level-equivalent‡** (non-overlapping 22.99) / **0.9805 sliding BPB** at **239.09M** and the table's shortest context (256 tokens), 5 epochs ([log](logs/wikitext-103_2026-07-04_07-03-39/log.txt)). Beats both its projection-equipped predecessor (21.93 / 0.9884 at 249.59M) and the earlier 669M MLP version (0.9894) — the architecture has now improved twice by *removing* components.
+†† The Small release tier — C=1024 / L=10, **fully spectral** (no MLP, no per-layer projections; `skip_proj_out`), single seed: **sliding-window per-BPE-token PPL 21.39 → 36.2 word-level-equivalent‡** (non-overlapping 22.99) / **0.9805 sliding BPB** at **239.09M** and the table's shortest context (256 tokens), 5 epochs. Beats both its projection-equipped predecessor (21.93 / 0.9884 at 249.59M) and the earlier 669M MLP version (0.9894) — the architecture has now improved twice by *removing* components.
 
-††† The Mini deployment tier — C=512 / L=10, fully spectral, single seed, trained scaling-law-guided (the D-ladder's 40-epoch rung, [Release Pipeline](TO-DO.md#release-pipeline)): **sliding-window per-BPE-token PPL 21.34 → 36.1 word-level-equivalent‡** (non-overlapping 22.97) / **0.9797 sliding BPB** at **72.89M** in ~54h on one RTX 5090 ([log](logs/wikitext-103_2026-07-15_10-53-46/log.txt)). The as-run margin over Small (0.9797 vs 0.9805) is **below the ~0.0010 noise floor — honestly a statistical tie at 3.3× fewer params** — achieved *while carrying* the measured ~+0.007 BPB MBS-48 batch handicap vs the table's MBS-8 entries; handicap-corrected ≈ 0.973 / ~20.9 per-token PPL *(estimate)*. Val never rose across 40 epochs (flatlined over the last ~4); the D-ladder's fitted data law predicted this result to Δ0.0007. Supersedes the 20-epoch rung (22.08 / 0.9906, [log](logs/wikitext-103_2026-07-14_09-11-32/log.txt)). Generation VRAM **1,252 MiB** ([generations](logs/wikitext-103_2026-07-15_10-53-46/generations.txt)).
+††† The Mini deployment tier — C=512 / L=10, fully spectral, single seed, trained scaling-law-guided (the D-ladder's 40-epoch rung, [Release Pipeline](TO-DO.md#release-pipeline)): **sliding-window per-BPE-token PPL 21.34 → 36.1 word-level-equivalent‡** (non-overlapping 22.97) / **0.9797 sliding BPB** at **72.89M** in ~54h on one RTX 5090. The as-run margin over Small (0.9797 vs 0.9805) is **below the ~0.0010 noise floor — honestly a statistical tie at 3.3× fewer params** — achieved *while carrying* the measured ~+0.007 BPB MBS-48 batch handicap vs the table's MBS-8 entries; handicap-corrected ≈ 0.973 / ~20.9 per-token PPL *(estimate)*. Val never rose across 40 epochs (flatlined over the last ~4); the D-ladder's fitted data law predicted this result to Δ0.0007. Supersedes the 20-epoch rung (22.08 / 0.9906). Generation VRAM **1,252 MiB**.
 
-- [3-seed variance study](runs.md#3-seed-variance-study-l2-c2048-20x-dropout-5-epochs)
-- Headline training logs: [Medium (0.9597 BPB)](logs/wikitext-103_2026-06-27_19-28-04/log.txt) · [Mini 40ep (0.9797 BPB)](logs/wikitext-103_2026-07-15_10-53-46/log.txt) · [Small (0.9805 BPB)](logs/wikitext-103_2026-07-04_07-03-39/log.txt)
-
-See [`runs.md`](runs.md) for a record of all training runs, logs, configs, and benchmark results with fully-reproducible point-in-time code snapshots.
+*(Historical v1 run logs, `runs.md`, and point-in-time v1 code snapshots are preserved in git history prior to the v2 cleanup.)*
 
 ### Areas for Improvement
 
