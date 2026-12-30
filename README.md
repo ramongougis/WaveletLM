@@ -624,17 +624,18 @@ Additional optional features, OFF by default, are also considered relatively min
 
 ## Results
 
-### WaveletLM v2 Controlled Scaling & Gated DeltaNet Ablation (WikiText-103, `4M` tokens)
+### WaveletLM v2 Controlled Scaling & Gated DeltaNet Ablation (WikiText-103)
 
-Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`waveletlm/`](waveletlm/) engine (`T=256`, `seed=1337`, Adagrad, `4M` training tokens = ~3.3% of one WT-103 epoch, zero NaNs):
+Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`waveletlm/`](waveletlm/) engine (`T=256`, `seed=1337`, Adagrad, zero NaNs):
 
-| Model Variant | Params | Val Loss (↓) | Test BPB (↓) | Token PPL (↓) | Word PPL (↓) | `O(1)` CUDA-Graph Decode | Log |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **v2 Micro** (Pure Spectral) | 24.77M | 5.3020 | 1.6968 | 200.48 | 497.17 | 60.2 tok/s | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_14-38-43/results_v2.json) |
-| **v2 Micro + DeltaNet `[2,6]`** | 24.91M | 5.2812 | 1.6948 | 199.20 | 493.45 | **62.8 tok/s** | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_15-46-58/results_v2.json) |
-| **v2 Mini + DeltaNet `[2,6]`** | **73.41M** | **5.1569** | **1.6500** | **173.21** | **418.92** | **54.0 tok/s** | [`results_v2.json`](logs/v2_mini_wikitext-103_2026-12-29_17-23-31/results_v2.json) |
+| Model Variant | Train Tokens | Params | Val Loss (↓) | Test BPB (↓) | Token PPL (↓) | Word PPL (↓) | `O(1)` CUDA-Graph Decode | Log |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v2 Micro** (Pure Spectral) | 4M | 24.77M | 5.3020 | 1.6968 | 200.48 | 497.17 | 60.2 tok/s | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_14-38-43/results_v2.json) |
+| **v2 Micro + DeltaNet `[2,6]`** | 4M | 24.91M | 5.2812 | 1.6948 | 199.20 | 493.45 | 62.8 tok/s | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_15-46-58/results_v2.json) |
+| **v2 Mini + DeltaNet `[2,6]`** | 4M | 73.41M | 5.1569 | 1.6500 | 173.21 | 418.92 | 54.0 tok/s | [`results_v2.json`](logs/v2_mini_wikitext-103_2026-12-29_17-23-31/results_v2.json) |
+| **v2 Micro + DeltaNet `[2,6]`** | **20M** | 24.91M | **4.5588** | **1.4544** | **94.00** | **204.73** | **64.4 tok/s** | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_21-28-08/results_v2.json) |
 
-Adding Gated DeltaNet branches at layers `[2,6]` (`+0.55%` params) solved synthetic MQAR associative recall (`2.9% → 100.0%`), improved every real-text WikiText-103 metric (`-3.72` Word PPL on Micro), and scaled cleanly to Mini `73.41M` (`-74.53` Word PPL / `-15.1%` at the exact same `4M`-token budget) while preserving `O(1)` constant-memory streaming decode.
+Adding Gated DeltaNet branches at layers `[2,6]` (`+0.55%` params) solved synthetic MQAR associative recall (`2.9% → 100.0%`), improved every real-text WikiText-103 metric (`-3.72` Word PPL on Micro), scaled cleanly to Mini `73.41M` (`-74.53` Word PPL / `-15.1%` at `4M` tokens), and dropped `24.91M` Micro Word PPL by **`-58.5%` (`493.45 → 204.73`, `BPB = 1.4544`, `64.4 tok/s`)** at `20M` tokens (~16.7% of one WT-103 epoch) with zero NaNs.
 
 ---
 
