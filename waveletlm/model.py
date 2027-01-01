@@ -55,6 +55,16 @@ class WaveletLMv2Config:
     deltanet_dim: int = 128
     deltanet_heads: int = 4
     deltanet_layers: Optional[List[int]] = None  # None = all layers when enabled
+    # Optional DeepSeek-Engram-style O(1) conditional memory lookup + zero-init residual gate
+    engram_enabled: bool = False
+    engram_dim: int = 64
+    engram_vocab_buckets: int = 65536
+    engram_layers: Optional[List[int]] = None  # None -> default early layers [1, 2]
+    # Optional Recurrent Depth / Looped Wavelet Depth (zero-init loop gate for warm-start!)
+    loop_start: int = -1
+    loop_end: int = -1
+    loop_steps: int = 1
+    loop_random_train: bool = False
     # Dropouts & Study 2b L1 sparsity
     dropout_embedding: float = 0.18
     dropout_mixer: float = 0.09
@@ -369,6 +379,19 @@ class WaveletLMv2Block(nn.Module):
             if use_dn else None
         )
 
+        # Optional DeepSeek-Engram-style O(1) conditional memory gate (ZERO-INIT for exact warm-start!)
+        eg_layers = cfg.engram_layers if cfg.engram_layers is not None else [1, 2]
+        self.engram_enabled = bool(cfg.engram_enabled and (layer_idx in eg_layers))
+        if self.engram_enabled:
+            self.engram_norm = nn.LayerNorm(cfg.engram_dim)
+            self.engram_proj = nn.Linear(cfg.engram_dim, cfg.C, bias=False)
+            self.engram_gate = nn.Linear(cfg.C, cfg.C, bias=True)
+            self.engram_alpha = nn.Parameter(torch.zeros(1))
+            with torch.no_grad():
+                nn.init.normal_(self.engram_proj.weight, std=1.0 / math.sqrt(cfg.engram_dim))
+                nn.init.zeros_(self.engram_gate.weight)
+                nn.init.zeros_(self.engram_gate.bias)
+
         # Study 2b L1 aux & exact-reconstruction per-scale steering hooks
         self._l1_aux: Optional[torch.Tensor] = None
         self._coeff_l1_enabled = cfg.coeff_l1_weight > 0.0
@@ -437,8 +460,16 @@ class WaveletLMv2Block(nn.Module):
             x = x + self.dropout_proj(recon)
         return x
 
+    def _apply_engram(self, x: torch.Tensor, mem_vec: Optional[torch.Tensor]) -> torch.Tensor:
+        if self.engram_enabled and mem_vec is not None:
+            m = self.engram_proj(self.engram_norm(mem_vec.to(x.dtype)))
+            g = torch.sigmoid(self.engram_gate(x)) * self.engram_alpha.to(x.dtype)
+            return x + g * m
+        return x
+
     def forward(self, x: torch.Tensor, prev_state: Optional[torch.Tensor] = None,
-                tok_emb: Optional[torch.Tensor] = None):
+                tok_emb: Optional[torch.Tensor] = None, mem_vec: Optional[torch.Tensor] = None):
+        x = self._apply_engram(x, mem_vec)
         x_in = x
         cur_rm = None
         gate_bias = None
@@ -459,7 +490,8 @@ class WaveletLMv2Block(nn.Module):
         return x, cur_rm
 
     def forward_prefill(self, x: torch.Tensor, prev_state: Optional[torch.Tensor] = None,
-                        tok_emb: Optional[torch.Tensor] = None):
+                        tok_emb: Optional[torch.Tensor] = None, mem_vec: Optional[torch.Tensor] = None):
+        x = self._apply_engram(x, mem_vec)
         x_in = x
         cur_rm = None
         gate_bias = None
@@ -487,8 +519,9 @@ class WaveletLMv2Block(nn.Module):
 
     def forward_step(self, x_t: torch.Tensor, blk_cache: dict, t_count: torch.Tensor,
                      prev_state: Optional[torch.Tensor] = None,
-                     tok_emb: Optional[torch.Tensor] = None):
+                     tok_emb: Optional[torch.Tensor] = None, mem_vec: Optional[torch.Tensor] = None):
         """CUDA-graph-safe O(1) block step on x_t [B, 1, C]. `t_count` is a 1-element fp32 tensor."""
+        x_t = self._apply_engram(x_t, mem_vec)
         x_in = x_t
         cur_rm = None
         gate_bias = None
@@ -539,21 +572,125 @@ class WaveletLMv2(nn.Module):
         if cfg.tie_embedding_to_lm_head:
             self.lm_head.weight = self.token_embedding.weight
 
-    def forward(self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None):
+        # Optional DeepSeek-Engram O(1) multi-gram lookup table (strictly causal, offloadable)
+        if cfg.engram_enabled:
+            self.engram_table = nn.Embedding(cfg.engram_vocab_buckets, cfg.engram_dim)
+            nn.init.normal_(self.engram_table.weight, mean=0.0, std=0.02)
+        else:
+            self.engram_table = None
+
+        # Optional Recurrent Depth / Looped Wavelet Depth (ZERO-INIT loop gate for warm-start!)
+        if cfg.loop_start >= 0 and cfg.loop_end > cfg.loop_start:
+            self.loop_gate = nn.Parameter(torch.zeros(1))
+        else:
+            self.loop_gate = None
+
+    def _lookup_engram(self, idx: torch.Tensor, external_vecs: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
+        if not self.cfg.engram_enabled:
+            return None
+        B, T = idx.shape
+        if self.engram_table is not None:
+            M = self.cfg.engram_vocab_buckets
+            i0 = idx.long()
+            i1 = F.pad(i0[:, :-1], (1, 0), value=0)
+            i2 = F.pad(i0[:, :-2], (2, 0), value=0)
+            h1 = (i0 * 2654435761) % M
+            h2 = (i1 * 1000003 + i0 * 97 + 17) % M
+            h3 = (i2 * 1000033 + i1 * 1000003 + i0 * 97 + 31) % M
+            vec = (self.engram_table(h1) + self.engram_table(h2) + self.engram_table(h3)) * (1.0 / 3.0)
+            if external_vecs is not None:
+                vec = vec + external_vecs.to(device=vec.device, dtype=vec.dtype)
+            return vec
+        return external_vecs
+
+    @torch.no_grad()
+    def expand_vocab_mean_init(self, new_vocab_size: int, merge_map: Dict[int, List[int]]) -> int:
+        """In-place SuperBPE vocabulary expansion preserving exact pretrained rows 0..old_V-1
+        and initializing every new superword row as the mean of its constituent GPT-2 subwords."""
+        old_v = self.token_embedding.num_embeddings
+        if new_vocab_size <= old_v:
+            return 0
+        dev = self.token_embedding.weight.device
+        dt = self.token_embedding.weight.dtype
+        old_w = self.token_embedding.weight.detach().clone()
+
+        new_emb = nn.Embedding(new_vocab_size, self.cfg.C, device=dev, dtype=dt)
+        new_emb.weight[:old_v].copy_(old_w)
+        # Fallback mean for any unmapped ID
+        global_mean = old_w.mean(dim=0)
+        n_mapped = 0
+        for new_id in range(old_v, new_vocab_size):
+            parts = merge_map.get(new_id) or merge_map.get(str(new_id))
+            if parts:
+                valid = [p for p in parts if 0 <= int(p) < old_v]
+                if valid:
+                    new_emb.weight[new_id].copy_(old_w[valid].mean(dim=0))
+                    n_mapped += 1
+                    continue
+            new_emb.weight[new_id].copy_(global_mean)
+
+        self.token_embedding = new_emb
+        old_head_w = None if self.cfg.tie_embedding_to_lm_head else self.lm_head.weight.detach().clone()
+        new_head = nn.Linear(self.cfg.C, new_vocab_size, bias=False, device=dev, dtype=dt)
+        if self.cfg.tie_embedding_to_lm_head:
+            new_head.weight = self.token_embedding.weight
+        else:
+            new_head.weight[:old_v].copy_(old_head_w)
+            h_mean = old_head_w.mean(dim=0)
+            for new_id in range(old_v, new_vocab_size):
+                parts = merge_map.get(new_id) or merge_map.get(str(new_id))
+                valid = [p for p in parts if 0 <= int(p) < old_v] if parts else []
+                new_head.weight[new_id].copy_(old_head_w[valid].mean(dim=0) if valid else h_mean)
+        self.lm_head = new_head
+        self.cfg.vocab_size = new_vocab_size
+        return n_mapped
+
+    def _run_layer(self, layer: WaveletLMv2Block, x: torch.Tensor, state: Optional[torch.Tensor],
+                   ple: Optional[torch.Tensor], mem_vec: Optional[torch.Tensor]):
+        if self.cfg.gradient_checkpointing and self.training:
+            from torch.utils.checkpoint import checkpoint
+            use_reent = layer.deltanet is not None
+            return checkpoint(layer, x, state, ple, mem_vec, use_reentrant=use_reent)
+        return layer(x, prev_state=state, tok_emb=ple, mem_vec=mem_vec)
+
+    def forward(self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None,
+                memory_vecs: Optional[torch.Tensor] = None, loop_steps: Optional[int] = None):
         tok_emb = self.token_embedding(idx)
         x = self.dropout_emb(tok_emb)
         ple = tok_emb if self.cfg.per_layer_embedding else None
+        mem_vec = self._lookup_engram(idx, memory_vecs)
         state = None
 
-        for layer in self.layers:
-            if self.cfg.gradient_checkpointing and self.training:
-                from torch.utils.checkpoint import checkpoint
-                # Non-reentrant checkpointing mismatches saved-tensor metadata inside @torch.jit.script
-                # scans (GatedDeltaNet); use reentrant checkpointing on DeltaNet blocks.
-                use_reent = layer.deltanet is not None
-                x, state = checkpoint(layer, x, state, ple, use_reentrant=use_reent)
-            else:
-                x, state = layer(x, prev_state=state, tok_emb=ple)
+        ls = self.cfg.loop_start
+        le = self.cfg.loop_end
+        k_max = int(loop_steps) if loop_steps is not None else int(self.cfg.loop_steps)
+        use_loop = (self.loop_gate is not None and 0 <= ls < le <= len(self.layers) and k_max > 1)
+
+        if not use_loop:
+            for layer in self.layers:
+                x, state = self._run_layer(layer, x, state, ple, mem_vec)
+        else:
+            # 1. Prelude layers (0 .. loop_start-1)
+            for layer in self.layers[:ls]:
+                x, state = self._run_layer(layer, x, state, ple, mem_vec)
+            # 2. Looped middle wavelet layers (Pass 0 = exact pretrained pass; Pass 1..K-1 = gated refinement!)
+            k_run = k_max
+            if self.training and self.cfg.loop_random_train and k_max > 1:
+                k_run = int(torch.randint(1, k_max + 1, (1,)).item())
+            for k in range(k_run):
+                if k == 0:
+                    for layer in self.layers[ls:le]:
+                        x, state = self._run_layer(layer, x, state, ple, mem_vec)
+                else:
+                    x_loop, st_loop = x, state
+                    for layer in self.layers[ls:le]:
+                        x_loop, st_loop = self._run_layer(layer, x_loop, st_loop, ple, mem_vec)
+                    g = torch.tanh(self.loop_gate).to(x.dtype)
+                    x = x + g * (x_loop - x)
+                    state = st_loop
+            # 3. Coda layers (loop_end .. L-1)
+            for layer in self.layers[le:]:
+                x, state = self._run_layer(layer, x, state, ple, mem_vec)
 
         logits = self.lm_head(self.dropout_lm(self.final_ln(x)))
         loss = None
@@ -569,14 +706,21 @@ class WaveletLMv2(nn.Module):
         tok_emb = self.token_embedding(idx)
         x = self.dropout_emb(tok_emb)
         ple = tok_emb if self.cfg.per_layer_embedding else None
+        mem_vec = self._lookup_engram(idx, None)
         state = None
         layer_caches = []
         for layer in self.layers:
-            x, state, blk_cache = layer.forward_prefill(x, prev_state=state, tok_emb=ple)
+            x, state, blk_cache = layer.forward_prefill(x, prev_state=state, tok_emb=ple, mem_vec=mem_vec)
             layer_caches.append(blk_cache)
         t_count = torch.tensor([float(idx.size(1))], device=idx.device, dtype=torch.float32)
+        B = idx.size(0)
+        prev_toks = torch.zeros((B, 2), device=idx.device, dtype=torch.long)
+        if idx.size(1) >= 1:
+            prev_toks[:, 1] = idx[:, -1]
+        if idx.size(1) >= 2:
+            prev_toks[:, 0] = idx[:, -2]
         logits = self.lm_head(self.dropout_lm(self.final_ln(x[:, -1:, :])))
-        return logits, {"layers": layer_caches, "t_count": t_count}
+        return logits, {"layers": layer_caches, "t_count": t_count, "prev_toks": prev_toks}
 
     def forward_step(self, next_idx: torch.Tensor, cache: dict) -> torch.Tensor:
         """CUDA-graph-safe O(1) decode step on next_idx [B, 1]. Mutates cache in-place."""
@@ -585,9 +729,21 @@ class WaveletLMv2(nn.Module):
         tok_emb = self.token_embedding(next_idx)
         x = self.dropout_emb(tok_emb)
         ple = tok_emb if self.cfg.per_layer_embedding else None
+        mem_vec = None
+        if self.cfg.engram_enabled and self.engram_table is not None:
+            M = self.cfg.engram_vocab_buckets
+            i0 = next_idx.long()
+            i1 = cache["prev_toks"][:, 1:2]
+            i2 = cache["prev_toks"][:, 0:1]
+            h1 = (i0 * 2654435761) % M
+            h2 = (i1 * 1000003 + i0 * 97 + 17) % M
+            h3 = (i2 * 1000033 + i1 * 1000003 + i0 * 97 + 31) % M
+            mem_vec = (self.engram_table(h1) + self.engram_table(h2) + self.engram_table(h3)) * (1.0 / 3.0)
+            cache["prev_toks"][:, 0].copy_(cache["prev_toks"][:, 1])
+            cache["prev_toks"][:, 1].copy_(i0[:, 0])
         state = None
         for i, layer in enumerate(self.layers):
-            x, state = layer.forward_step(x, cache["layers"][i], t_count, prev_state=state, tok_emb=ple)
+            x, state = layer.forward_step(x, cache["layers"][i], t_count, prev_state=state, tok_emb=ple, mem_vec=mem_vec)
         return self.lm_head(self.dropout_lm(self.final_ln(x)))
 
     @classmethod

@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from waveletlm import CUDAGraphStreamRunner, WaveletLMv2, WaveletLMv2Config
+from waveletlm import CUDAGraphStreamRunner, SuperBPETokenizer, WaveletLMv2, WaveletLMv2Config
 
 CANONICAL_TEST_WORDS = {
     "wikitext-103": 245_569,
@@ -230,6 +230,21 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--eval-interval", type=int, default=250)
     ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on total optimizer steps (0 = full epochs)")
+    ap.add_argument("--tag", type=str, default="", help="Optional suffix tag for the log run directory")
+    # In-place warm-start & 2025-2026 Pretraining Efficiency Upgrades
+    ap.add_argument("--resume", type=str, default="", help="Path to pretrained best_model.pt for in-place warm-start")
+    ap.add_argument("--engram", action="store_true", help="Enable DeepSeek-Engram O(1) lookup + zero-init gate")
+    ap.add_argument("--engram-dim", type=int, default=64)
+    ap.add_argument("--engram-buckets", type=int, default=65536)
+    ap.add_argument("--engram-layers", type=str, default="1,2", help="Comma-separated layers for Engram injection")
+    ap.add_argument("--loop-start", type=int, default=-1, help="Start layer for Looped Wavelet Depth (-1 = disabled)")
+    ap.add_argument("--loop-end", type=int, default=-1, help="End layer (exclusive) for Looped Wavelet Depth")
+    ap.add_argument("--loop-steps", type=int, default=1, help="Number of recurrent depth passes (e.g. 2..4)")
+    ap.add_argument("--loop-random-train", action="store_true", help="Randomize loop depth 1..K during training")
+    ap.add_argument("--superbpe", type=str, default="", help="Path to saved SuperBPE JSON vocab (or target save path)")
+    ap.add_argument("--train-superbpe", type=int, default=0, help="If >0 and --superbpe file missing, train N superword merges")
+    ap.add_argument("--synthetic-mix", type=str, default="", help="Path to Rosie TPT Dream-to-Dataset JSONL for 1/3 synthetic blending")
+    ap.add_argument("--synthetic-ratio", type=float, default=0.33, help="Fraction of training micro-batches drawn from --synthetic-mix")
     args = ap.parse_args()
 
     set_seed(args.seed)
@@ -238,10 +253,69 @@ def main() -> None:
     C = C_map[args.preset]
     dn_dim = max(64, C // 4)
     dn_layers = None if args.deltanet_layers == "all" else [int(x) for x in args.deltanet_layers.split(",") if x.strip()]
+    eg_layers = [int(x) for x in args.engram_layers.split(",") if x.strip()] if args.engram else None
 
     tr, va, te, enc, bpt = load_dataset_tokens(args.dataset, max_train_tokens=args.max_train_tokens)
+    orig_test_bytes = int(round(bpt * len(te)))
+
+    # Optional SuperBPE reversible sequence compression (Stage-2 cross-whitespace superwords)
+    sbpe: SuperBPETokenizer | None = None
+    if args.superbpe or args.train_superbpe > 0:
+        sbpe_path = Path(args.superbpe) if args.superbpe else (ROOT / ".cache" / f"superbpe_{args.dataset}_{args.train_superbpe}.json")
+        if sbpe_path.exists():
+            sbpe = SuperBPETokenizer.load(sbpe_path)
+            print(f"[SuperBPE] Loaded {sbpe_path} (vocab={sbpe.n_vocab}, +{len(sbpe.merges)} superwords)", flush=True)
+        else:
+            n_m = args.train_superbpe if args.train_superbpe > 0 else 4096
+            sbpe = SuperBPETokenizer.train_from_gpt2_ids(tr.numpy(), n_merges=n_m)
+            sbpe.save(sbpe_path)
+            print(f"[SuperBPE] Saved -> {sbpe_path} | samples: {', '.join(sbpe.sample_superwords(10))}", flush=True)
+        tr_len0, te_len0 = len(tr), len(te)
+        tr = torch.from_numpy(sbpe.compress_array_fast(tr.numpy())).long()
+        va = torch.from_numpy(sbpe.compress_array_fast(va.numpy())).long()
+        te = torch.from_numpy(sbpe.compress_array_fast(te.numpy())).long()
+        enc = sbpe
+        bpt = orig_test_bytes / max(1, len(te))
+        print(
+            f"[SuperBPE] Compressed splits | train: {tr_len0:,} -> {len(tr):,} ({(1-len(tr)/max(1,tr_len0))*100:.1f}% shorter) "
+            f"| test: {te_len0:,} -> {len(te):,} | new bytes/tok={bpt:.4f}",
+            flush=True,
+        )
+
+    # Optional Rosie Dream-to-Dataset TPT synthetic mix (e.g. 1/3 verified dreams + 2/3 real corpus)
+    syn_tr = None
+    if args.synthetic_mix:
+        sp = Path(args.synthetic_mix)
+        if not sp.exists():
+            raise FileNotFoundError(f"--synthetic-mix file not found: {sp}")
+        eot_ids = enc.encode("<|endoftext|>", allowed_special="all")
+        syn_chunks = []
+        n_rows = 0
+        for line in sp.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            txt = str(obj.get("text", "")).strip()
+            if len(txt) < 16:
+                continue
+            toks = enc.encode(txt, disallowed_special=()) + eot_ids
+            syn_chunks.append(torch.tensor(toks, dtype=torch.long))
+            n_rows += 1
+        if syn_chunks:
+            syn_tr = torch.cat(syn_chunks)
+            print(f"[SyntheticMix] Loaded {n_rows:,} verified dream entries ({len(syn_tr):,} tokens) @ ratio={args.synthetic_ratio:.2f}", flush=True)
+
+    # When resuming from a GPT-2 checkpoint WITH SuperBPE expansion, build at old vocab first then Mean-Init expand!
+    resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
+    init_vocab = enc.n_vocab
+    if resume_ckpt is not None:
+        old_cfg = resume_ckpt.get("config_v2", {})
+        if old_cfg:
+            init_vocab = int(old_cfg.get("vocab_size", init_vocab))
+
     cfg = WaveletLMv2Config(
-        vocab_size=enc.n_vocab,
+        vocab_size=init_vocab,
         C=C,
         layers=10,
         levels=7,
@@ -258,14 +332,34 @@ def main() -> None:
         deltanet_dim=dn_dim,
         deltanet_heads=4,
         deltanet_layers=dn_layers,
+        engram_enabled=args.engram,
+        engram_dim=args.engram_dim,
+        engram_vocab_buckets=args.engram_buckets,
+        engram_layers=eg_layers,
+        loop_start=args.loop_start,
+        loop_end=args.loop_end,
+        loop_steps=args.loop_steps,
+        loop_random_train=args.loop_random_train,
         coeff_l1_weight=args.coeff_l1,
         gradient_checkpointing=args.grad_ckpt,
     )
     model = WaveletLMv2(cfg).to(device)
+
+    if resume_ckpt is not None:
+        sd = resume_ckpt["model_state"] if isinstance(resume_ckpt, dict) and "model_state" in resume_ckpt else resume_ckpt
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        print(f"[RESUME] Loaded {args.resume} | new zero-init keys={len(missing)} | unexpected={len(unexpected)}", flush=True)
+        if missing:
+            print(f"  [RESUME] New module keys (sample): {missing[:6]}", flush=True)
+        if sbpe is not None and enc.n_vocab > model.cfg.vocab_size:
+            n_map = model.expand_vocab_mean_init(enc.n_vocab, sbpe.merge_map)
+            print(f"[SuperBPE Mean-Init] Expanded vocab {init_vocab} -> {enc.n_vocab} ({n_map} superwords mean-initialized!)", flush=True)
+
     n_params = sum(p.numel() for p in model.parameters())
 
     ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = ROOT / "logs" / f"v2_{args.preset}_{args.dataset}_{ts}"
+    tag_s = f"_{args.tag}" if args.tag else ""
+    run_dir = ROOT / "logs" / f"v2_{args.preset}_{args.dataset}{tag_s}_{ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config_v2.json").write_text(json.dumps({**asdict(cfg), **vars(args)}, indent=2), encoding="utf-8")
 
@@ -326,6 +420,11 @@ def main() -> None:
         off = ix[:, None] + arange_T
         return split_data[off].to(device, non_blocking=True), split_data[off + 1].to(device, non_blocking=True)
 
+    def _train_batch():
+        if syn_tr is not None and len(syn_tr) > T + 2 and random.random() < args.synthetic_ratio:
+            return _batch(syn_tr)
+        return _batch(tr)
+
     best_val = float("inf")
     t0 = time.time()
     pbar = tqdm(range(total_steps), desc=f"v2-{args.preset}", mininterval=15.0)
@@ -343,7 +442,7 @@ def main() -> None:
 
         loss_acc = 0.0
         for _ in range(args.grad_accum):
-            xb, yb = _batch(tr)
+            xb, yb = _train_batch()
             with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=use_amp):
                 _, loss = model(xb, yb)
                 loss = loss / args.grad_accum
@@ -420,6 +519,13 @@ def main() -> None:
         "n_train_tokens": int(len(tr)),
         "deltanet": args.deltanet,
         "deltanet_layers": dn_layers if args.deltanet else [],
+        "engram": args.engram,
+        "loop_start": args.loop_start,
+        "loop_end": args.loop_end,
+        "loop_steps": args.loop_steps,
+        "superbpe_vocab": int(enc.n_vocab),
+        "resumed_from": args.resume or None,
+        "synthetic_mix": args.synthetic_mix or None,
         "optimizer": args.optimizer,
         "n_params": int(n_params),
         "best_val_loss": round(best_val, 5),

@@ -10,6 +10,7 @@ from waveletlm.model import (
     WaveletLMv2Block,
     WaveletLMv2Config,
 )
+from waveletlm.superbpe import SuperBPETokenizer
 
 __all__ = [
     "WaveletLMv2Config",
@@ -20,4 +21,5 @@ __all__ = [
     "WaveletLMv2Block",
     "WaveletLMv2",
     "CUDAGraphStreamRunner",
+    "SuperBPETokenizer",
 ]
