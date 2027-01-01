@@ -26,8 +26,6 @@ import time
 
 os.environ.setdefault("HF_DATASETS_DISABLE_PROGRESS_BARS", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
-os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
 
 import torch
 import torch.nn.functional as F
@@ -127,6 +125,60 @@ def load_dataset_tokens(dataset: str, max_train_tokens: int = 0):
         torch.save({"train": tr, "val": va, "test": te, "test_bytes": tb}, cache_path)
         return tr.long(), va.long(), te.long(), enc, tb / max(1, len(te))
 
+    if dataset in ("curriculum", "fineweb-edu"):
+        # Clean, non-harmful developmental curriculum (25% TinyStories -> 25% SimpleWiki/Cosmopedia -> 50% FineWeb-Edu)
+        # Evaluated on canonical WikiText-103 val/test so BPB & PPL(word) stay apples-to-apples!
+        cap = max_train_tokens if max_train_tokens > 0 else 200_000_000
+        cap_tag = f"{cap // 1_000_000}M"
+        cache_path = cache_dir / f"{dataset}-{cap_tag}_gpt2.pt"
+        if cache_path.exists():
+            c = torch.load(cache_path, weights_only=False)
+            tr, va, te = c["train"].long(), c["val"].long(), c["test"].long()
+            tb = int(c["test_bytes"])
+            return tr, va, te, enc, tb / max(1, len(te))
+
+        # Load canonical WT-103 val/test for comparable BPB/PPL
+        _, va, te, _, bpt_wt = load_dataset_tokens("wikitext-103", max_train_tokens=1_000_000)
+        tb = int(round(bpt_wt * len(te)))
+        eot = enc.encode("<|endoftext|>", allowed_special="all")
+
+        def _stream_stage(hf_repo: str, hf_cfg: str | None, split: str, target_toks: int, text_col: str = "text"):
+            print(f"  [Curriculum] Streaming {target_toks/1e6:.1f}M tokens from {hf_repo} ({hf_cfg or 'default'})...", flush=True)
+            kw = {"split": split, "streaming": True}
+            ds = load_dataset(hf_repo, hf_cfg, **kw) if hf_cfg else load_dataset(hf_repo, **kw)
+            chunks, n_t = [], 0
+            for row in ds:
+                txt = str(row.get(text_col, "")).strip()
+                if len(txt) < 24:
+                    continue
+                toks = enc.encode(txt, disallowed_special=()) + eot
+                chunks.append(torch.tensor(toks, dtype=torch.int32))
+                n_t += len(toks)
+                if n_t >= target_toks:
+                    break
+            return torch.cat(chunks)[:target_toks]
+
+        stages = []
+        if dataset == "fineweb-edu":
+            stages.append(_stream_stage("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", cap))
+        else:
+            t_ts = int(cap * 0.25)
+            t_mid = int(cap * 0.25)
+            t_fw = cap - t_ts - t_mid
+            # Stage 1: Prosocial narrative foundation (TinyStories)
+            stages.append(_stream_stage("roneneldan/TinyStories", None, "train", t_ts))
+            # Stage 2: Post-TinyStories clear educational / young-reader explanations (Cosmopedia stories/khan or SimpleWiki)
+            try:
+                stages.append(_stream_stage("wikimedia/wikipedia", "20231101.simple", "train", t_mid))
+            except Exception:
+                stages.append(_stream_stage("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", t_mid))
+            # Stage 3: High-quality academic/general educational prose (FineWeb-Edu, non-harmful filtered)
+            stages.append(_stream_stage("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", t_fw))
+
+        tr = torch.cat(stages)[:cap]
+        torch.save({"train": tr, "val": va.to(torch.int32), "test": te.to(torch.int32), "test_bytes": tb}, cache_path)
+        return tr.long(), va.long(), te.long(), enc, tb / max(1, len(te))
+
     raise ValueError(f"Unsupported dataset: {dataset}")
 
 
@@ -160,7 +212,7 @@ def eval_sliding_window(model: WaveletLMv2, data: torch.Tensor, T: int, device: 
 def main() -> None:
     ap = argparse.ArgumentParser("WaveletLM v2 Trainer")
     ap.add_argument("--preset", choices=["micro", "mini", "small"], default="micro")
-    ap.add_argument("--dataset", choices=["wikitext-103", "wikitext-2", "tinystories"], default="wikitext-103")
+    ap.add_argument("--dataset", choices=["wikitext-103", "wikitext-2", "tinystories", "curriculum", "fineweb-edu"], default="wikitext-103")
     ap.add_argument("--max-train-tokens", type=int, default=0, help="Optional token cap (0=full WT / 20M TinyStories)")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--block-size", type=int, default=256)
