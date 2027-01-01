@@ -94,8 +94,9 @@ Key v2 architectural defaults (see [`waveletlm/model.py`](waveletlm/model.py) an
 | `tie_embedding_to_lm_head` | True | Share token embedding and LM head weights |
 | `block_size` | 256 | Training context length (`O(1)` streaming generalizes to 32k–65k+ at inference) |
 | `--mbs` / `--grad-accum` | `8` / `1` | Micro-batch size & gradient accumulation (`--grad-ckpt` fits Mini 73M in ~1.0 GB VRAM) |
-| `--optimizer` / `--lr` | `Adagrad` / `0.03–0.035` | Batch-scaled Adagrad with `warmup=0.30` and shipping dropouts (`emb=0.18, mix=0.09, proj=0.09, head=0.216`) |
-| `--dataset` | `wikitext-103` | Dataset cache (`wikitext-103`, `pg19`, `pile`) |
+| `--optimizer` / `--lr` | `Adagrad` / `0.03–0.035` | Batch-scaled Adagrad, AdamW, or **Muon+AdamW** hybrid (`--optimizer Muon`) with `warmup=0.30` and shipping dropouts |
+| `--dataset` | `wikitext-103` | Dataset cache (`wikitext-103`, `wikitext-2`, `tinystories`, `curriculum` [`25% TinyStories + 25% SimpleWiki + 50% FineWeb-Edu`], `fineweb-edu`) |
+| `--resume` / Efficiency Hooks | Optional | In-place warm-start adaptation (`--resume`), lossless cross-whitespace **`SuperBPE`** (`--superbpe` / `--train-superbpe`, Mean-Init vocab expansion), zero-init **`Engram`** $O(1)$ conditional memory gate (`--engram`), zero-init **Looped Wavelet Depth** (`--loop-start/--loop-end/--loop-steps`), and synthetic TPT data mixing (`--synthetic-mix`); see [`scripts/bench_efficiency_ablations.py`](scripts/bench_efficiency_ablations.py) |
 
 v2 training runs save `results_v2.json` and checkpoints under `logs/v2_<preset>_<dataset>_<timestamp>/`.
 
@@ -632,8 +633,11 @@ Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`wavele
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **v2 Micro** (Pure Spectral) | 4M | 24.77M | 5.3020 | 1.6968 | 200.48 | 497.17 | 60.2 tok/s | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_14-38-43/results_v2.json) |
 | **v2 Micro + DeltaNet `[2,6]`** | 4M | 24.91M | 5.2812 | 1.6948 | 199.20 | 493.45 | 62.8 tok/s | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_15-46-58/results_v2.json) |
-| **v2 Mini + DeltaNet `[2,6]`** | 4M | 73.41M | 5.1569 | 1.6500 | 173.21 | 418.92 | 54.0 tok/s | [`results_v2.json`](logs/v2_mini_wikitext-103_2026-12-29_17-23-31/results_v2.json) |
-| **v2 Micro + DeltaNet `[2,6]`** | **20M** | 24.91M | **4.5588** | **1.4544** | **94.00** | **204.73** | **64.4 tok/s** | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_21-28-08/results_v2.json) |
+| **v2 Mini + DeltaNet `[2,6]`** | 4M (WT-103) | 73.41M | 5.1569 | 1.6500 | 173.21 | 418.92 | 54.0 tok/s (2060) | [`results_v2.json`](logs/v2_mini_wikitext-103_2026-12-29_17-23-31/results_v2.json) |
+| **v2 Micro + DeltaNet `[2,6]`** | **20M** (WT-103) | 24.91M | **4.5588** | **1.4544** | **94.00** | **204.73** | **64.4 tok/s** (2060) | [`results_v2.json`](logs/v2_micro_wikitext-103_2026-12-29_21-28-08/results_v2.json) |
+| **v2 Mini + DeltaNet `[2,6]`** *(Zero-Shot)* | **200M** *(Curriculum\*)* | 73.41M | 5.2257 *(ZS)* | **1.6155** *(ZS)* | **155.53** *(ZS)* | — *(ZS)* | **91.7 tok/s** (A40) | [`results_v2.json`](logs/v2_mini_curriculum_2027-01-01_08-51-37/results_v2.json) |
+
+*\*Zero-Shot Clean Curriculum (`200M` tokens, 1 epoch, `bf16` on 1× A40, `635 min`): trained on `50M TinyStories + 50M Simple Wikipedia + 100M FineWeb-Edu` (`0%` WikiText-103 training exposure) and evaluated completely zero-shot on canonical WikiText-103 test (`NLL = 5.0468`, `BPB = 1.6155`, `PPL(tok) = 155.53`, `91.7 tok/s` O(1) CUDA-Graph streaming, zero NaNs)—outperforming the in-domain `4M`-token WT-103 Mini (`1.6500` BPB) despite zero WT-103 training data.*
 
 Adding Gated DeltaNet branches at layers `[2,6]` (`+0.55%` params) solved synthetic MQAR associative recall (`2.9% → 100.0%`), improved every real-text WikiText-103 metric (`-3.72` Word PPL on Micro), scaled cleanly to Mini `73.41M` (`-74.53` Word PPL / `-15.1%` at `4M` tokens), and dropped `24.91M` Micro Word PPL by **`-58.5%` (`493.45 → 204.73`, `BPB = 1.4544`, `64.4 tok/s`)** at `20M` tokens (~16.7% of one WT-103 epoch) with zero NaNs.
 
