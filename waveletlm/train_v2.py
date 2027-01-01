@@ -68,7 +68,7 @@ def load_dataset_tokens(dataset: str, max_train_tokens: int = 0):
                 tr = tr[:max_train_tokens]
             return tr, va, te, enc, tb / max(1, len(te))
         hf_cfg = "wikitext-103-raw-v1" if dataset == "wikitext-103" else "wikitext-2-raw-v1"
-        ds = load_dataset("wikitext", hf_cfg)
+        ds = load_dataset("Salesforce/wikitext", hf_cfg)
 
         def _enc_split(sp):
             sep = torch.tensor(enc.encode("\n\n"), dtype=torch.int32)
