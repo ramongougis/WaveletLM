@@ -656,6 +656,19 @@ Controlled head-to-head on 1× A40 (`bf16`, `T=256`, `20M` tokens of the `25% Ti
 - **Key Takeaways:** Swapping Adagrad for **Muon+AdamW** cut zero-shot PPL by **−9.3%** (`1092.6 → 990.7`, `−0.0313` BPB) with zero extra parameters. Adding DeepSeek-style **`Engram`** $O(1)$ conditional memory at layers `[1,2]` stacked on top for the clear #1 result (**`2.1935` BPB / `946.15` PPL**, **−13.4% PPL vs. Adagrad**) at only `+1.7 min` wall-time overhead over plain Muon (`73.4m` vs. `71.7m`).
 - **\*SuperBPE & Patching Probes:** `t2_superbpe_muon` merged `4,096` cross-whitespace superwords (`50,257 → 54,353`), cutting training steps by `16.5%` (`59.5m` fastest wall-clock) and still beating Adagrad on tokenizer-immune BPB (`2.2313` vs. `2.2396`; per-token PPL is not directly comparable across vocab sizes because each SuperBPE token carries more bytes). Note that its merges were fitted on the first 2M tokens of the TinyStories stage only; fitting across the balanced curriculum is expected to improve it further. Standalone **`t2_calm_hnet_probe`** confirmed `94.72%` exact 4-token reconstruction in `300` steps (`val NLL = 0.2358`, `4×` step reduction) and `3.28` tokens/chunk (`69.5%` sequence compression) via entropy-triggered H-Net chunking.
 
+### In-Place Warm-Start Upgrades (Track 1 — `73.41M` Mini, `600`-Step Muon Warm-Start)
+
+Head-to-head zero-retrain warm-start comparison resuming from the `200M`-token Mini checkpoint (`1.6155` zero-shot WT-103 BPB) for `600` Muon steps (`~9.8M` tokens of the sequential `20M` curriculum, `bf16` on 1× A40; full summary in `logs/efficiency_ablations_track1.json`):
+
+| Warm-Start Arm | Params | Zero-Init / Expanded Keys | Zero-Shot WT-103 BPB (↓) | Token PPL (↓) | `O(1)` Decode | Train Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`t1_looped_depth`** *(L3–7 ×2)* | 73.41M | `1` (`loop_gate`) | **1.6578** | **177.50** | 96.4 tok/s | 49.2m |
+| `t1_engram_gate` *(Engram L1,2)* | 78.20M | `13` (`engram_*`) | 1.6700 | 184.37 | 103.3 tok/s | 44.0m |
+| `t1_superbpe_expand` *(54.4K vocab)* | 75.51M | `4,096` Mean-Init superwords | 1.6777 | 273.76\* | **116.2 tok/s** | **37.4m** |
+| `t1_rosie_tpt` *(33% Rosie dreams)* | 73.41M | `0` (`4,472` TPT traces) | 1.6814 | 191.04 | 61.0 tok/s | 42.6m |
+
+- **Key Takeaways:** All 4 warm-start adapters loaded with `0` unexpected keys and zero NaNs. **`t1_looped_depth`** led on BPB (`1.6578`), while **`t1_superbpe_expand`** achieved the fastest step time (`37.4m`) and **`116.2 tok/s`** (~`139` GPT-2-equivalent tok/s) with validation loss still dropping steeply (`5.959 → 5.871 → 5.836`) at Step 600. All 4 arms sat above the `1.6155` base checkpoint solely because `600` steps of the sequential `20M` curriculum only traversed the TinyStories + SimpleWiki prefix without reaching FineWeb-Edu (and `t1_rosie_tpt` repeated `106K` dream tokens ~30× at `ratio=0.33`, showing TPT distillation should use lower ratios like `0.05` or larger dream banks). Production warm-starts should run directly on `--dataset fineweb-edu` with a gentler backbone LR.
+
 ---
 
 ### Full-Budget Historical Benchmarks (v1 Spectral Core)
@@ -749,7 +762,7 @@ Epoch derivations from source papers and released training scripts:
 
 With the dense MLPs, PKM/FwPKM, and `proj_out` already removed in the fully spectral core (`73M` Mini / `239M` Small), the main remaining levers are:
 
-**Fresh multi-billion-token pretraining**: The WikiText-103 epoch axis is largely mined out (`~0.96` BPB ceiling at `C=512`). Moving to 10–15B fresh tokens (Pile / PG-19 blend) with reduced dropout is the largest capability lever.
+**Fresh multi-billion-token pretraining (Planned Scaling Tiers):** The WikiText-103 epoch axis is largely mined out (`~0.96` BPB ceiling at `C=512`), while our `73.41M` v2 Mini curriculum run (`1.6155` zero-shot WT-103 BPB) has only seen `200M` tokens (~13% of Chinchilla optimal) with Adagrad and without `Engram`. Pending compute budget, the planned v2 scaling ladder (adding `torch.compile` for ~1.8×–2.2× training speedup) targets: **Tier A / A+** (`78M` Mini + DeltaNet + Muon + Engram on `1B–2B` clean tokens, ~1–2 days on 1× RTX 5090), **Tier B** (`250M` Small `C=1024` + DeltaNet + Muon + Engram on `3B–5B` tokens), and **Tier C** (`~900M` Medium `C=2048` + SuperBPE on `10B–20B` tokens).
 
 **Attention-free in-context retrieval**: Upgrading the associative-memory bypass from un-decayed Katharopoulos accumulation to a **chunkwise-parallel Gated DeltaNet** (L2-normalized `q, k`, RMSNorm'd `v`, erase-before-write delta rule) and/or post-hoc **SALT** lookup addresses the measured [in-context recall gap](TO-DO.md#in-context-recall-the-honest-gap-and-an-attention-free-program) while preserving $O(T)$ training and $O(1)$ streaming decode.
 
