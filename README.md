@@ -641,6 +641,21 @@ Controlled local RTX 2060 (6 GB VRAM) head-to-head using the standalone [`wavele
 
 Adding Gated DeltaNet branches at layers `[2,6]` (`+0.55%` params) solved synthetic MQAR associative recall (`2.9% → 100.0%`), improved every real-text WikiText-103 metric (`-3.72` Word PPL on Micro), scaled cleanly to Mini `73.41M` (`-74.53` Word PPL / `-15.1%` at `4M` tokens), and dropped `24.91M` Micro Word PPL by **`-58.5%` (`493.45 → 204.73`, `BPB = 1.4544`, `64.4 tok/s`)** at `20M` tokens (~16.7% of one WT-103 epoch) with zero NaNs.
 
+### 2025–2026 Efficiency Ablation Suite (Track 2 — From-Scratch Micro, 20M Curriculum Tokens)
+
+Controlled head-to-head on 1× A40 (`bf16`, `T=256`, `20M` tokens of the `25% TinyStories + 25% SimpleWiki + 50% FineWeb-Edu` curriculum, evaluated **zero-shot** on canonical WikiText-103 test via [`scripts/bench_efficiency_ablations.py`](scripts/bench_efficiency_ablations.py), full log in [`logs/efficiency_ablations_track2.json`](logs/efficiency_ablations_track2.json)):
+
+| Ablation Arm | Params | Optimizer | Train Tokens | Best Val (↓) | Zero-Shot WT-103 BPB (↓) | Token PPL (↓) | `O(1)` Decode | Wall Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `t2_adagrad_base` (Baseline) | 24.91M | Adagrad | 20.0M | 6.9792 | 2.2396 | 1092.56 | 83.4 tok/s | 66.6m |
+| `t2_superbpe_muon` *(54.4K vocab)* | 25.96M | Muon | 16.7M *(−16.5%)* | 7.4578\* | 2.2313 | 1744.10\* | 97.0 tok/s | **59.5m** |
+| `t2_muon` (Muon+AdamW) | 24.91M | Muon | 20.0M | 6.9010 | 2.2083 | 990.70 | **130.9 tok/s** | 71.7m |
+| `t2_looped_muon` *(L3–7 ×2)* | 24.91M | Muon | 20.0M | 6.9204 | 2.2062 | 984.47 | 96.2 tok/s | 100.1m |
+| **`t2_engram_muon` *(Engram L1,2)*** | 29.27M | Muon | 20.0M | **6.8543** | **2.1935** | **946.15** | 83.7 tok/s | 73.4m |
+
+- **Key Takeaways:** Swapping Adagrad for **Muon+AdamW** cut zero-shot PPL by **−9.3%** (`1092.6 → 990.7`, `−0.0313` BPB) with zero extra parameters. Adding DeepSeek-style **`Engram`** $O(1)$ conditional memory at layers `[1,2]` stacked on top for the clear #1 result (**`2.1935` BPB / `946.15` PPL**, **−13.4% PPL vs. Adagrad**) at only `+1.7 min` wall-time overhead over plain Muon (`73.4m` vs. `71.7m`).
+- **\*SuperBPE & Patching Probes:** `t2_superbpe_muon` merged `4,096` cross-whitespace superwords (`50,257 → 54,353`), cutting training steps by `16.5%` (`59.5m` fastest wall-clock) and still beating Adagrad on tokenizer-immune BPB (`2.2313` vs. `2.2396`; per-token PPL is not directly comparable across vocab sizes because each SuperBPE token carries more bytes). Note that its merges were fitted on the first 2M tokens of the TinyStories stage only; fitting across the balanced curriculum is expected to improve it further. Standalone **`t2_calm_hnet_probe`** confirmed `94.72%` exact 4-token reconstruction in `300` steps (`val NLL = 0.2358`, `4×` step reduction) and `3.28` tokens/chunk (`69.5%` sequence compression) via entropy-triggered H-Net chunking.
+
 ---
 
 ### Full-Budget Historical Benchmarks (v1 Spectral Core)
