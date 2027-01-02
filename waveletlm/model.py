@@ -60,6 +60,8 @@ class WaveletLMv2Config:
     engram_dim: int = 64
     engram_vocab_buckets: int = 65536
     engram_layers: Optional[List[int]] = None  # None -> default early layers [1, 2]
+    # Optional Zero-Init Salience-Weighted Multi-Scale decompose_bypass (O(T) train, O(1) stream, 0 attention!)
+    salience_bypass: bool = False
     # Optional Recurrent Depth / Looped Wavelet Depth (zero-init loop gate for warm-start!)
     loop_start: int = -1
     loop_end: int = -1
@@ -334,11 +336,19 @@ class WaveletLMv2Block(nn.Module):
             self.embedding_residual_gamma = nn.Parameter(torch.full((cfg.C,), 0.1))
 
         self.decompose_bypass = cfg.decompose_bypass
+        self.salience_bypass = bool(cfg.decompose_bypass and cfg.salience_bypass)
         if cfg.decompose_bypass:
             self.history_gains = nn.Parameter(torch.zeros(self.S, cfg.C))
             self.cross_layer_mix = nn.Linear(cfg.C, cfg.C, bias=False)
             with torch.no_grad():
                 self.cross_layer_mix.weight.copy_(0.5 * torch.eye(cfg.C))
+            if self.salience_bypass:
+                # Zero-init linear salience scorer with bias = log(e - 1) so softplus(bias) == 1.0000
+                # -> Step 0 is BIT-EXACT identical to uniform cumsum(x)/t for warm-start & stability!
+                self.salience_proj = nn.Linear(cfg.C, self.S, bias=True)
+                with torch.no_grad():
+                    nn.init.zeros_(self.salience_proj.weight)
+                    nn.init.constant_(self.salience_proj.bias, 0.541324854612918)
 
         self.wavelet_decomp_norm = cfg.wavelet_decomp_norm
         if cfg.wavelet_decomp_norm:
@@ -476,9 +486,18 @@ class WaveletLMv2Block(nn.Module):
         if self.decompose_bypass:
             T = x.size(1)
             xf = x.float()
-            cur_rm = (torch.cumsum(xf, dim=1) / torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, -1, 1)).to(x.dtype)
-            ctx = cur_rm + self.cross_layer_mix(prev_state) if prev_state is not None else cur_rm
-            gate_bias = torch.stack([ctx * self.history_gains[s].view(1, 1, self.C) for s in range(self.S)], dim=2)
+            if self.salience_bypass:
+                w = F.softplus(self.salience_proj(x).float()).clamp(min=1e-4)  # [B, T, S]
+                w_sum = torch.cumsum(w, dim=1)                                 # [B, T, S]
+                wx_sum = torch.cumsum(xf.unsqueeze(2) * w.unsqueeze(-1), dim=1)  # [B, T, S, C]
+                cur_rm_s = (wx_sum / w_sum.unsqueeze(-1)).to(x.dtype)          # [B, T, S, C]
+                cur_rm = cur_rm_s.mean(dim=2)                                  # [B, T, C]
+                ctx_s = cur_rm_s + self.cross_layer_mix(prev_state).unsqueeze(2) if prev_state is not None else cur_rm_s
+                gate_bias = ctx_s * self.history_gains.view(1, 1, self.S, self.C)
+            else:
+                cur_rm = (torch.cumsum(xf, dim=1) / torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, -1, 1)).to(x.dtype)
+                ctx = cur_rm + self.cross_layer_mix(prev_state) if prev_state is not None else cur_rm
+                gate_bias = torch.stack([ctx * self.history_gains[s].view(1, 1, self.C) for s in range(self.S)], dim=2)
 
         if self.per_layer_embedding and tok_emb is not None:
             x = x + self.embedding_residual_gamma * tok_emb
@@ -496,13 +515,25 @@ class WaveletLMv2Block(nn.Module):
         cur_rm = None
         gate_bias = None
         rm_sum = None
+        w_sum_last = None
         if self.decompose_bypass:
             T = x.size(1)
             xf = x.float()
-            rm_sum = xf.sum(dim=1, keepdim=True)  # [B, 1, C] fp32
-            cur_rm = (torch.cumsum(xf, dim=1) / torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, -1, 1)).to(x.dtype)
-            ctx = cur_rm + self.cross_layer_mix(prev_state) if prev_state is not None else cur_rm
-            gate_bias = torch.stack([ctx * self.history_gains[s].view(1, 1, self.C) for s in range(self.S)], dim=2)
+            if self.salience_bypass:
+                w = F.softplus(self.salience_proj(x).float()).clamp(min=1e-4)  # [B, T, S]
+                w_sum = torch.cumsum(w, dim=1)
+                wx_sum = torch.cumsum(xf.unsqueeze(2) * w.unsqueeze(-1), dim=1)  # [B, T, S, C]
+                rm_sum = wx_sum[:, -1:, :, :].contiguous()                     # [B, 1, S, C] fp32
+                w_sum_last = w_sum[:, -1:, :].contiguous()                     # [B, 1, S] fp32
+                cur_rm_s = (wx_sum / w_sum.unsqueeze(-1)).to(x.dtype)
+                cur_rm = cur_rm_s.mean(dim=2)
+                ctx_s = cur_rm_s + self.cross_layer_mix(prev_state).unsqueeze(2) if prev_state is not None else cur_rm_s
+                gate_bias = ctx_s * self.history_gains.view(1, 1, self.S, self.C)
+            else:
+                rm_sum = xf.sum(dim=1, keepdim=True)  # [B, 1, C] fp32
+                cur_rm = (torch.cumsum(xf, dim=1) / torch.arange(1, T + 1, device=x.device, dtype=torch.float32).view(1, -1, 1)).to(x.dtype)
+                ctx = cur_rm + self.cross_layer_mix(prev_state) if prev_state is not None else cur_rm
+                gate_bias = torch.stack([ctx * self.history_gains[s].view(1, 1, self.C) for s in range(self.S)], dim=2)
 
         if self.per_layer_embedding and tok_emb is not None:
             x = x + self.embedding_residual_gamma * tok_emb
@@ -515,7 +546,7 @@ class WaveletLMv2Block(nn.Module):
             dn_out, dn_state = self.deltanet(x_in, return_state=True)
             x = x + dn_out
 
-        return x, cur_rm, {"rings": rings, "rm_sum": rm_sum, "dn_state": dn_state}
+        return x, cur_rm, {"rings": rings, "rm_sum": rm_sum, "w_sum": w_sum_last, "dn_state": dn_state}
 
     def forward_step(self, x_t: torch.Tensor, blk_cache: dict, t_count: torch.Tensor,
                      prev_state: Optional[torch.Tensor] = None,
@@ -526,10 +557,19 @@ class WaveletLMv2Block(nn.Module):
         cur_rm = None
         gate_bias = None
         if self.decompose_bypass:
-            blk_cache["rm_sum"].add_(x_t.float())
-            cur_rm = (blk_cache["rm_sum"] / t_count).to(x_t.dtype)
-            ctx = cur_rm + self.cross_layer_mix(prev_state) if prev_state is not None else cur_rm
-            gate_bias = torch.stack([ctx * self.history_gains[s].view(1, 1, self.C) for s in range(self.S)], dim=2)
+            if self.salience_bypass:
+                w_t = F.softplus(self.salience_proj(x_t).float()).clamp(min=1e-4)  # [B, 1, S]
+                blk_cache["w_sum"].add_(w_t)
+                blk_cache["rm_sum"].add_(x_t.float().unsqueeze(2) * w_t.unsqueeze(-1))
+                cur_rm_s = (blk_cache["rm_sum"] / blk_cache["w_sum"].unsqueeze(-1)).to(x_t.dtype)
+                cur_rm = cur_rm_s.mean(dim=2)
+                ctx_s = cur_rm_s + self.cross_layer_mix(prev_state).unsqueeze(2) if prev_state is not None else cur_rm_s
+                gate_bias = ctx_s * self.history_gains.view(1, 1, self.S, self.C)
+            else:
+                blk_cache["rm_sum"].add_(x_t.float())
+                cur_rm = (blk_cache["rm_sum"] / t_count).to(x_t.dtype)
+                ctx = cur_rm + self.cross_layer_mix(prev_state) if prev_state is not None else cur_rm
+                gate_bias = torch.stack([ctx * self.history_gains[s].view(1, 1, self.C) for s in range(self.S)], dim=2)
 
         if self.per_layer_embedding and tok_emb is not None:
             x_t = x_t + self.embedding_residual_gamma * tok_emb
@@ -695,7 +735,7 @@ class WaveletLMv2(nn.Module):
         logits = self.lm_head(self.dropout_lm(self.final_ln(x)))
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1).long())
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1).long())
             if self.cfg.coeff_l1_weight > 0.0:
                 l1s = [l._l1_aux for l in self.layers if l._l1_aux is not None]
                 if l1s:
@@ -813,6 +853,7 @@ class CUDAGraphStreamRunner:
             {
                 "rings": [r.clone() for r in lc["rings"]],
                 "rm_sum": lc["rm_sum"].clone() if lc["rm_sum"] is not None else None,
+                "w_sum": lc["w_sum"].clone() if lc.get("w_sum") is not None else None,
                 "dn_state": (
                     {k: v.clone() for k, v in lc["dn_state"].items()}
                     if lc["dn_state"] is not None else None
@@ -845,6 +886,8 @@ class CUDAGraphStreamRunner:
                 r.copy_(sr)
             if lc["rm_sum"] is not None:
                 lc["rm_sum"].copy_(sv["rm_sum"])
+            if lc.get("w_sum") is not None and sv.get("w_sum") is not None:
+                lc["w_sum"].copy_(sv["w_sum"])
             if lc["dn_state"] is not None:
                 for k in lc["dn_state"]:
                     lc["dn_state"][k].copy_(sv["dn_state"][k])

@@ -237,6 +237,7 @@ def main() -> None:
     ap.add_argument("--engram-dim", type=int, default=64)
     ap.add_argument("--engram-buckets", type=int, default=65536)
     ap.add_argument("--engram-layers", type=str, default="1,2", help="Comma-separated layers for Engram injection")
+    ap.add_argument("--salience-bypass", action="store_true", help="Enable zero-init Salience-Weighted Multi-Scale decompose_bypass (O(T), 0 attention)")
     ap.add_argument("--loop-start", type=int, default=-1, help="Start layer for Looped Wavelet Depth (-1 = disabled)")
     ap.add_argument("--loop-end", type=int, default=-1, help="End layer (exclusive) for Looped Wavelet Depth")
     ap.add_argument("--loop-steps", type=int, default=1, help="Number of recurrent depth passes (e.g. 2..4)")
@@ -336,6 +337,7 @@ def main() -> None:
         engram_dim=args.engram_dim,
         engram_vocab_buckets=args.engram_buckets,
         engram_layers=eg_layers,
+        salience_bypass=args.salience_bypass,
         loop_start=args.loop_start,
         loop_end=args.loop_end,
         loop_steps=args.loop_steps,
